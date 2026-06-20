@@ -1,226 +1,232 @@
-# Bombman — Gameplay Specification
+# Bombman Game Spec
 
-This is the single source of truth for gameplay rules. The C engine
-(`server-c/src/game.c`) and the JS client (`src/client/game/*`) are both
-implementations of THIS document. If code disagrees with the spec, the
-spec wins and the code is broken until fixed.
+Companion to `protocol.md`. That doc describes what travels on the wire;
+this one describes the rules the server simulates and the client mirrors.
+Constants quoted here are the authoritative values — when this doc and a
+source file disagree, the source file is the truth and this doc is stale.
 
-The wire format is documented separately in `protocol.md` — this file is
-about WHAT the simulation does, not how bytes flow.
+## 1. Map & tick
 
----
-
-## 1. World
-
-- **Grid**: 15 columns × 13 rows of tiles. Origin is top-left, +x right, +y down.
-- **Tile**: 16 sub-tile units wide (sub-tile = "logical pixel"). Centre of
-  tile (tx,ty) sits at `(tx*16 + 8, ty*16 + 8)`.
-- **Tile kinds**:
-  - `EMPTY (0)` — passable.
-  - `WALL  (1)` — solid, indestructible. Forms the outer border and an
-    alternating-pillar grid on `(even,even)` interior tiles.
-  - `BRICK (2)` — solid, destroyable. Sprinkled ~50% on remaining tiles,
-    cleared from spawn corners + one orthogonal neighbour each.
-  - `RUBBLE (3)` — solid, indestructible. Reserved; not produced by the
-    classic ruleset. Battle Royale shrink turns outer tiles into RUBBLE.
-- **Tick rate**: 30 Hz fixed. All durations expressed in ticks; convert by
-  `seconds * 30`.
+- Arena is `MAP_W × MAP_H` = **15 × 13** tiles (`src/shared/state.js`,
+  `server-c/src/game.h`). Simulation runs at **30 Hz** (`TICK_HZ`).
+- Tile kinds: `EMPTY=0, WALL=1, BRICK=2, RUBBLE=3`. Walls form the fixed
+  odd-coordinate lattice; bricks are scattered into the remaining empty
+  cells deterministically from the `seed` carried in WELCOME so every
+  client paints the same first frame even before the first STATE arrives.
+- Positions are integer **sub-tile units** with `TILE=16` per tile,
+  letting the engine simulate motion without floats.
 
 ## 2. Players
 
-- Up to 8 concurrent slots. Each slot has stable `pid 0..7`.
-- **Spawn corners**: `(1,1) (13,11) (1,11) (13,1) (7,1) (1,7) (13,7) (7,11)`.
-- `hp = 1`. No regen.
-- **Hitbox**: AABB ±7 sub-tile units around `(x16, y16)`. A 14-wide hitbox
-  inside a 16-wide tile lets the player just fit through any 1-tile gap.
-- **Starting loadout (per spawn / round reset)**:
-  - `power = 1` (small bomb — single-tile flame each direction).
-  - `bombs_max = 1` simultaneous bomb.
-  - `speed = 2` sub-tile units / tick.
-- **Corridor snap**: when a held direction is blocked by a tile the player
-  is only marginally overlapping (off-centre by ≤ HALF on the perpendicular
-  axis), the engine nudges them 1 sub-unit onto the cross-axis grid each
-  tick so they slip into the corridor instead of getting stuck on a corner.
-  This is the classic Bomberman "you don't have to be pixel-perfect" feel.
-- **Facing**: 0=right 1=left 2=down 3=up — last non-zero movement updates it.
-- **Death**: when blast lands on the player's tile. PF_ALIVE clears, hp=0,
-  `EVT_KILL` is emitted. A dead player still occupies their pid; they do
-  not respawn within a round.
+### Starting loadout
 
-## 3. Input
+Set in `game_join` (`server-c/src/game.c:136`) and reapplied on every
+`start_new_round` / `start_new_match`:
 
-Edge-triggered 7-bit field carried in `OP_INPUT`:
+| field | value | note |
+|---|---|---|
+| `hp` | 1 | one hit kills |
+| `bombs_max` | 1 | how many can be live at once |
+| `power` | **1** | small blast on spawn — pick up FIRE to grow |
+| `speed` | 2 | sub-tile units per tick |
 
-| Bit | Name   | Meaning                                    |
-|-----|--------|--------------------------------------------|
-| 0   | UP     | Held: y velocity −1 unit/tick step         |
-| 1   | DOWN   | Held: y velocity +1                        |
-| 2   | LEFT   | Held: x velocity −1                        |
-| 3   | RIGHT  | Held: x velocity +1                        |
-| 4   | BOMB   | Rising edge → place bomb at current tile   |
-| 5   | ACTION | Rising edge → use special (kick / punch)   |
-| 6   | READY  | LOBBY-only toggle, ignored elsewhere       |
+The `power=1` start is intentional: previously it was 2, which let a
+spawn-camped player kill neighbours in the first second. With 1, the
+first 5–10 s of a round are spent breaking bricks and grabbing FIRE.
 
-The client SHOULD only send when bits change ("edge-triggered"). Server
-treats any non-edge resend as idempotent.
+### Movement
 
-Movement: per tick the player attempts `(dx, dy) * speed` sub-tile units.
-X and Y are resolved independently so corner-sliding works. Movement is
-blocked by WALL / BRICK / RUBBLE / other bombs (except the bomb the player
-is currently standing on).
+`try_move` (`server-c/src/game.c`) calls `rect_clear` with the player's
+**pre-move AABB** (`cur_x16, cur_y16`) — not just the centre tile. Any
+bomb whose tile overlaps that AABB is treated as walkable, which is what
+lets a player roll off a freshly placed bomb without snagging the instant
+their centre crosses the tile boundary. The half-extent (`HALF=7`) is one
+unit shy of `TILE/2=8` so the AABB doesn't quite touch the wall on a
+perfectly centred tile.
 
-## 4. Bombs
+### Corridor snap
 
-- **Fuse**: 90 ticks = **3 seconds**. Long enough to escape a power-2
-  blast on foot at the default speed.
-- **Placement**: `BOMB` edge → place a bomb at the player's current tile,
-  iff `bombs_active < bombs_max` AND the tile is EMPTY AND no other bomb
-  there.
-- **Owner**: bomb remembers the placing pid; when it explodes the slot
-  refunds to that pid (so the player can place again).
-- **Solid**: bombs block movement for everyone, including the placer once
-  they step off. The placer can stand on their fresh bomb (special-case
-  in collision).
-- **Chain reactions**: a blast that touches another bomb sets that bomb's
-  fuse to 1 — it detonates next tick. Cascades naturally.
+When a held direction is blocked and the player is offset from the
+cross-axis tile centre by `≤ HALF` sub-units, `corridor_snap`
+(`server-c/src/game.c`) nudges 1 unit per tick toward that centre and
+re-tests. This is the classic Bomberman "corner-cut" — players can turn
+into a corridor without first stopping to align pixel-perfectly. Bricks
+themselves never move; only the player drifts.
 
-## 5. Explosions
+## 3. Bombs
 
-The blast is a **plus-sign**: the centre tile + up to `power` tiles in
-each of the four cardinal directions.
+- `BOMB_FUSE_TICKS = 90` (3 s @ 30 Hz). Defined in
+  `server-c/src/game.h` and mirrored in `src/shared/state.js`. Wider
+  fuse than the original 60 ticks (2 s) because the new `power=1` start
+  was leaving players no time to escape their own first bomb on a
+  laggy connection.
+- Blast geometry: cross from the bomb tile, reaching up to `power`
+  tiles per arm. `WALL` blocks the flame outright (no flame tile past
+  it). `BRICK` / `RUBBLE` burns once and then stops the arm — exactly
+  one brick per arm per blast. The server enforces this in
+  `blast_tile`; the client mirrors it in
+  `src/client/game/world.js:addExplosion` so the visuals match.
+- Kick / punch: walking into a bomb when `PF_KICK` is set sets the
+  bomb's `vx` or `vy` to ±4 sub-units / tick (one quarter tile / tick).
+  Punched bombs additionally carry `hops_left` so they don't slide
+  forever.
 
-For each direction d, walk r = 1..power:
+## 4. Pickups
 
+Kinds (`PICKUP` in `src/shared/state.js`, `PK_*` in
+`server-c/src/game.h`): `FIRE, BOMB, SPEED, KICK, PUNCH, GHOST, SHIELD,
+LINE_BOMB, DASH`. Which kinds drop in a given mode is gated by the
+`pickup_mask` on `ModeCfg` (`server-c/src/modes.h`):
+
+- `PM_CLASSIC = FIRE | BOMB | SPEED | KICK`
+- `PM_LEGACY  = FIRE | BOMB` — the 1985 ruleset, intentionally bare
+- `PM_ALL     = everything`
+
+`modes_pick_kind` reservoir-samples one set bit so every enabled kind
+has equal weight regardless of bitmask density.
+
+## 5. Phases & rounds
+
+State machine:
 ```
-tile = grid[ty + dy*r, tx + dx*r]
-if tile == WALL or RUBBLE:   stop (no flame on this tile)
-draw flame on tile
-if tile == BRICK:            turn to EMPTY, drop pickup roll, stop
-if a player is on this tile: kill them (unless SHIELD consumes the hit)
-if a bomb is on this tile:   set its fuse to 1 (chain)
-if a pickup is on this tile: destroy it
-```
-
-**Invariants** (tested in `09-bots-and-ready` style):
-- A single bomb destroys **at most ONE** BRICK per direction.
-- A single bomb destroys **at most 4** BRICKs total (one per direction).
-- Flame never passes a WALL or RUBBLE.
-- Flame never appears past a BRICK in the same direction.
-
-**Pickup drop**: on each destroyed BRICK, roll once: 30% chance to drop a
-pickup. The pickup kind is chosen from the mode's pickup mask via
-`modes_pick_kind()`. PK_NONE = no drop. Cap: `MAX_PICKUPS` global
-ceiling.
-
-## 6. Pickups
-
-A pickup sits on a tile until a live player walks over it. Pickup applies
-on contact, fires `EVT_PICKUP_TAKEN`, the pickup is removed. Flames
-destroy pickups.
-
-| Kind        | Effect                                             | Modes |
-|-------------|----------------------------------------------------|-------|
-| FIRE        | power += 1 (cap 8)                                 | all   |
-| BOMB        | bombs_max += 1 (cap 8)                             | all   |
-| SPEED       | speed += 1 (cap 6)                                 | all   |
-| KICK        | PF_KICK — walking into own bomb kicks it forward   | all   |
-| PUNCH       | PF_PUNCH — ACTION launches adjacent bomb 3 tiles   | FUN   |
-| GHOST       | PF_GHOST 5 s — pass through bricks (NOT walls)     | FUN   |
-| SHIELD      | PF_SHIELD — absorbs the next blast hit             | FUN   |
-| LINE_BOMB   | PF_LINE_BOMB — placing also drops bombs in a row   | FUN   |
-| DASH        | PF_DASH one-shot — ACTION teleports 1 tile forward | FUN   |
-
-**Classic / Battle Royale / Legacy** modes drop ONLY FIRE / BOMB / SPEED /
-KICK. **FUN** mode adds the rest. Keeping classic clean is a deliberate
-design choice — too many wild pickups make rounds chaotic.
-
-## 7. Phases & Rounds
-
-Phase enum: `LOBBY(0) → COUNTDOWN(1) → PLAYING(2) → ROUND_END(3) → MATCH_END(4)`.
-
-```
-LOBBY    : roster, ready toggles. Transition when ≥ 1 human is connected
-           AND every non-gone human has ready=1 AND total active slots ≥ 2.
-           Bots are pre-ready, so a single human + ≥ 1 bot triggers the
-           start. A lone human cannot start — the server refuses and the
-           client UI shows "Add at least one bot" and disables the READY
-           button (you can't win or lose alone). → COUNTDOWN
-COUNTDOWN: 45 ticks (1.5 s) freeze. Server broadcasts EVT_PHASE_CHANGE
-           each remaining whole-second tick. → start_new_round → PLAYING
-PLAYING  : full simulation. Last-player-standing detection runs every
-           tick — when ≤ 1 non-gone player is PF_ALIVE among ≥ 2 active
-           slots, the round ends.
-ROUND_END: 90 ticks hold. Winner's wins ladder ticks +1. If wins ≥
-           target_wins for that pid → MATCH_END, else → COUNTDOWN of
-           the next round.
-MATCH_END: 150 ticks (5 s) victory hold, then wins ladder wiped and all
-           humans cleared to ready=0 → LOBBY (rematch requires re-ready).
+LOBBY ──▶ COUNTDOWN ──▶ PLAYING ──▶ ROUND_END ─┐
+  ▲                                             │
+  │       (next round, wins<target)             │
+  ├─────────────────────────────────────────────┘
+  │
+  │       (wins==target)
+  └────────────── MATCH_END
 ```
 
-**Target wins** per mode (overridable via LOBBY_CMD SET_WINS_TARGET 1..9):
-- CLASSIC          : 3 (best of 5)
-- BATTLE_ROYALE    : 5 (best of 9)
-- LEGACY           : 3
-- FUN              : 3
+Wire values mirror `protocol.md`: `0=LOBBY, 1=COUNTDOWN, 2=PLAYING,
+3=ROUND_END, 4=MATCH_END`.
+
+### LOBBY → COUNTDOWN gate
+
+The transition fires when **all three** hold (`game_tick` LOBBY branch,
+`server-c/src/game.c`):
+
+1. At least one human is connected (`humans >= 1`).
+2. Every connected human has toggled READY (`humans_ready == humans`).
+3. **At least 2 non-`gone` active slots exist** (`active >= 2`).
+
+Clause 3 is the alone-player guard: a single human with no bots can
+never win or lose, so the server refuses to start an unresolvable round
+rather than stranding the player on the lobby screen.
+
+### COUNTDOWN length
+
+`match_end_timer = (TICK_HZ * 3) / 2 = 45 ticks` — **1.5 s**. The
+`PHASE_CHANGE` payload reports `2` whole seconds remaining on entry
+(the client renders "2, 1, GO"). The previous 3-second hold felt
+sluggish on a mobile screen where players just want the round to start.
+
+### ROUND_END / MATCH_END
+
+`round_end_timer` holds the post-kill camera for ~3 s; `match_end_timer`
+holds the final-screen for ~5 s. `game_target_wins` reads
+`wins_target_override` first (LOBBY_CMD SET_WINS_TARGET, 1..9), falling
+back to `MODE_CFG[mode].target_wins`.
+
+## 6. Bots
+
+### Tiers (effective `bot_diff`)
+
+| value | name | behaviour |
+|---|---|---|
+| 0 | Stupid | random walk; ~3 %/tick chance to drop a bomb **with no escape check** — will sometimes suicide |
+| 1 | Average | BFS goal pursuit; bombs only when adjacent to a brick AND a safe retreat exists |
+| 2 | Expert | same as Average plus line-of-sight enemy bombing |
+
+The escape check (Average / Expert) calls
+`build_danger_map_with_hypothetical` and `can_escape_after_bomb` in
+`server-c/src/bot.c` — a BFS over the danger map that includes the
+bomb the bot is about to place. If no safe tile is reachable inside
+the fuse window, the bomb is not dropped. Stupid skips that check
+entirely; that's the point — it feels like a real but reckless
+opponent, not a punching bag.
+
+### Random as a preference, not a tier
+
+`bot_diff_pref` (preference) and `bot_diff` (effective level) are
+separate fields on `Player` (`server-c/src/game.h`).
+
+- `bot_diff_pref ∈ {0, 1, 2, 3}` — 3 = "random". Stored at `bot_init`
+  time and **preserved across rounds**.
+- `bot_diff ∈ {0, 1, 2}` — resolved by `bot_resolve_diff(pref)` in
+  `server-c/src/bot.c`. For pref 0..2 the value is identity; for pref
+  3 it samples uniformly from {0, 1, 2} using the bot RNG.
+  `start_new_round` (`server-c/src/game.c`) re-resolves `bot_diff`
+  from the stored preference on every round, so a "random" bot can
+  flip personality between rounds.
+
+### CLI / wire
+
+- `server-c/src/main.c` `-d` flag now accepts **0..3** (was 0..2).
+- LOBBY_ROSTER `flags` bits 2..3 carry `bot_diff_pref`, **not** the
+  resolved level — so a "random" slot keeps showing as `random` in the
+  client roster across rounds. The client `DIFF_LABEL` in
+  `src/client/ui/roster.js` therefore has four entries:
+  `['stupid', 'avg', 'expert', 'random']`.
+
+## 7. UI: alone-player gate
+
+`src/client/ui/ready.js`:
+
+- When `lastRoster.length <= 1`, the READY button gets `disabled +
+  .ready-disabled` (greyed) and `waitMsg` shows the amber pulsing
+  warning `"Add at least one bot — you can't play alone"`. CSS lives
+  in `src/client/styles.css` (`.ready-wait-warn`, `.ready-disabled`).
+- Clicking the button while alone calls `flashLonely()` to re-trigger
+  the pulse animation without toggling — the click is consumed so the
+  player never sends a doomed READY edge.
+- The bot-difficulty dropdown in `src/client/ui/lobby.js` has four
+  options: `Stupid`, `Average`, `Expert`, `Random`. Default selection
+  is `Average` (value 1).
+
+This is purely advisory — the server gate in §5 is the real
+enforcement. The client UX is there so the player understands *why*
+nothing happens when alone.
 
 ## 8. Modes
 
-- **CLASSIC**: vanilla. No ring, no extra pickups.
-- **BATTLE_ROYALE**: at tick 600 (20 s into round), an inward ring shrink
-  begins. Every 120 ticks (4 s) one extra outer layer turns into RUBBLE
-  killing whoever stands there. Shrink stops when the playable area is
-  3×3 around the centre.
-- **LEGACY**: classic ruleset only — no SPEED, no KICK pickup, fuse 3 s,
-  bomb cap caps at 2. (Period feel — small set, hard.)
-- **FUN**: all pickups eligible. Mega-burst odds inflated, drop chance
-  bumped to 40%.
+`server-c/src/modes.c` `MODE_CFG[4]`:
 
-## 9. Bots
+| id | name | wins | shrink | pickup_mask | flags |
+|---|---|---|---|---|---|
+| 0 | CLASSIC | 3 | — | CLASSIC | — |
+| 1 | BATTLE_ROYALE | 5 | start=600t, step=120t | CLASSIC | friendly_fire |
+| 2 | LEGACY | 3 | — | LEGACY | sudden_death |
+| 3 | FUN | 5 | — | ALL | friendly_fire, wild_pickups |
 
-- 3 difficulty tiers plus a "random" preference:
-  - `0 = Stupid` — random walk, ~3 %/tick chance to drop a bomb with NO
-    escape check. Will sometimes suicide. Feels like a real opponent
-    that's just dumb — not a punching bag.
-  - `1 = Average` — BFS to the nearest tile adjacent to a brick, drops a
-    bomb only when an escape path exists.
-  - `2 = Expert` — BFS to the nearest reachable enemy, bombs on
-    line-of-fire opportunities + brick adjacency, escape verified.
-  - `3 = Random` — preference only. The server resolves it to a fresh
-    `0..2` at the start of EVERY round, so the bot's personality flips
-    between rounds. Stored as `bot_diff_pref`; the effective level lives
-    in `bot_diff` and is re-rolled in `start_new_round`.
-- LOBBY_ROSTER carries `bot_diff_pref` (so the UI keeps showing "random"
-  for those bots even after the dice rolls), NOT the resolved level.
-- Bots run server-side; they consume the same input bitfield as humans.
-- Bots are pre-marked `ready=1` so the lobby never gates on them.
-- Levels 1 and 2 only place a bomb when `can_escape_after_bomb()` proves a
-  safe retreat exists. Level 0 skips the proof on purpose.
+Battle royale notes: `shrink_start_tick = 600` (20 s) and
+`pickup_mask = PM_CLASSIC`. The 20-second grace is intentionally
+short — the ring closing is what the mode is *about*, so the grace
+window only exists to let players grab two or three bricks. PM_CLASSIC
+keeps the toolkit tight; the chaos comes from the ring, not from a
+pile of GHOST / SHIELD pickups.
 
-## 10. Win Conditions
+Legacy keeps the original Bomberman feel: no SPEED, no KICK, no
+PUNCH, no GHOST. Sudden death drops walls inward from the edges every
+30 ticks once the round passes 90 s (`apply_sudden_death`).
 
-- **Round winner**: the last `PF_ALIVE` player when ≥ 2 active slots
-  remain. If 0 alive (mutual kill), winner = 0xFF (draw), no wins delta.
-- **Match winner**: first pid to reach the target wins.
-- **Forfeit**: a player who disconnects in PLAYING stays as a corpse on
-  the map; they don't count toward "still alive". A disconnect in LOBBY
-  evicts the slot.
+## 9. Invariants
 
-## 11. Invariants (testable)
+Reference list — every claim here is enforced by the code today; treat
+a violation as a bug.
 
-1. After any `EVT_EXPLOSION`, the tiles list contains 0 newly-emptied
-   tiles past the first WALL or RUBBLE in each direction.
-2. After any `EVT_EXPLOSION`, at most one BRICK per direction (max 4
-   total) transitioned to EMPTY.
-3. `bombs_active <= bombs_max` for every player every tick.
-4. After every tile mutation, `EVT_EXPLOSION` (one per detonation) and
-   the next STATE frame agree on the post-blast map.
-5. The phase machine never skips a phase. Every transition fires
-   exactly one `EVT_PHASE_CHANGE`.
-6. Bot levels 1 and 2 never decide to place a bomb without a verifiable
-   escape path. Level 0 (Stupid) is allowed to.
-7. The LOBBY → COUNTDOWN gate requires at least 2 non-gone active slots
-   (humans + bots). A lone player never starts a round.
-
----
-
-End of spec. Code that contradicts this file is a bug.
+1. STATE is the source of truth; EVENT is advisory. The server never
+   relies on the client having received a particular EVENT.
+2. Positions on the wire are signed 16-bit sub-tile units; clients
+   divide by 16 for tile space.
+3. INPUT is edge-triggered. The server stores the last bitmap and
+   re-applies it every tick until a new edge arrives.
+4. Bot-bots and bot-humans share the same `Player` slot. The only
+   difference is that `bot_tick()` writes `input_bits` instead of a
+   network INPUT frame.
+5. `gone` slots are never compacted. Pids stay stable on the wire so a
+   reconnect can address the same slot.
+6. Bot tiers 1 and 2 **never** bomb without a verified escape path.
+   Tier 0 may.
+7. `LOBBY → COUNTDOWN` requires `active >= 2` non-`gone` slots. A lone
+   human cannot start a round.
