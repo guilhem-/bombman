@@ -1,0 +1,13 @@
+node_modules
+dist
+build
+.pio
+.vscode
+.DS_Store
+server-c/build/
+*.o
+assets-raw/
+# Built client bundle staged for LittleFS upload — regenerable via
+#   npm run build && cp -r dist/* firmware-esp32/data/
+firmware-esp32/data/assets/
+firmware-esp32/data/index.html

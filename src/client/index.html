@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+    <meta name="theme-color" content="#111" />
+    <title>Bombman</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script>
+      // Captive-portal routing: a big-screen viewport that explicitly asks for
+      // the host display (?host=1) is redirected to host.html. Plain "/" always
+      // shows the player lobby so dev / kiosk / projector use cases all share
+      // the same default UX — phones got confused when ?p= was forgotten.
+      (function() {
+        try {
+          var q = new URLSearchParams(location.search);
+          if (q.has('host')) location.replace('./host.html' + location.search);
+        } catch (_) { /* noop */ }
+      })();
+    </script>
+  </head>
+  <body class="orient-landscape">
+    <canvas id="stage"></canvas>
+    <div id="hud"></div>
+    <div id="overlay"></div>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

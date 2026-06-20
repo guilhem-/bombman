@@ -1,0 +1,21 @@
+{
+  "name": "bombman",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Multiplayer Bomberman clone (PixiJS v8 + Howler + raw WebSocket).",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && mkdir -p firmware-esp32/data && find firmware-esp32/data -mindepth 1 ! -name README.md -delete && cp -r dist/* firmware-esp32/data/",
+    "test": "node test/run.mjs",
+    "serve-c": "make -C server-c && server-c/build/bombman-server"
+  },
+  "dependencies": {
+    "pixi.js": "^8.0.0",
+    "howler": "^2.2.4"
+  },
+  "devDependencies": {
+    "vite": "^5.0.0",
+    "ws": "^8.0.0"
+  }
+}
