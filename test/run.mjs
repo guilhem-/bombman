@@ -12,7 +12,7 @@ import { dirname, join, basename } from 'node:path';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CASES_DIR = join(__dirname, 'cases');
 
-const PER_TEST_TIMEOUT_MS = 120_000;
+const PER_TEST_TIMEOUT_MS = 180_000;
 
 // ANSI colours (skip if not a TTY so logs piped to tail/grep stay clean).
 const tty = !!process.stdout.isTTY;

@@ -8,10 +8,13 @@
 //   - GameState (read every frame for player lives + round)
 //   - EVENT (KILL feeds the right-side ticker, CHAT pops emote bubbles)
 
-import { OP } from '../../shared/opcodes.js';
+import { OP, EVT, PHASE } from '../../shared/opcodes.js';
+import { Audio } from '../audio.js';
 
 const EMOTES = ['\u{1F604}', '\u{1F620}', '\u{1F4A3}', '\u{1F44B}'];
-const EVT_KILL = 2;
+// EVT.* are canonical one-indexed wire kinds. A local zero-indexed copy used
+// to fire kill-feed entries on every EXPLOSION and bump the round counter on
+// every PICKUP_TAKEN — always import.
 const KILL_FEED_MAX = 5;
 const KILL_FEED_FADE_MS = 5000;
 const BUBBLE_MS = 2000;
@@ -61,6 +64,46 @@ export function mountHUD(app, sock, scene) {
   }
   hud.appendChild(palette);
 
+  // Audio toggles — sit in the top-right corner of the HUD. Defaults are
+  // OFF (set in audio.js), so a fresh visitor sees both buttons in their
+  // off state and has to opt in. State persists across reloads via
+  // localStorage (the Audio module handles the storage).
+  const audioBar = document.createElement('div');
+  audioBar.className = 'hud-audio-bar';
+  function makeAudioToggle(label, isOn, onChange, glyphOn, glyphOff) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'hud-audio-btn';
+    b.setAttribute('aria-label', label + (isOn() ? ' (on)' : ' (off)'));
+    function paint() {
+      const on = isOn();
+      b.classList.toggle('hud-audio-on', on);
+      b.classList.toggle('hud-audio-off', !on);
+      b.textContent = on ? glyphOn : glyphOff;
+      b.title = `${label}: ${on ? 'ON' : 'OFF'} — click to ${on ? 'mute' : 'unmute'}`;
+    }
+    b.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      onChange(!isOn());
+      paint();
+    });
+    paint();
+    return b;
+  }
+  audioBar.appendChild(makeAudioToggle(
+    'Sound effects',
+    () => Audio.isSfxEnabled(),
+    (v) => Audio.setSfxEnabled(v),
+    '\u{1F50A}', '\u{1F507}',   /* 🔊 / 🔇 */
+  ));
+  audioBar.appendChild(makeAudioToggle(
+    'Music',
+    () => Audio.isMusicEnabled(),
+    (v) => Audio.setMusicEnabled(v),
+    '\u{1F3B5}', '\u{1F507}',   /* 🎵 / 🔇 */
+  ));
+  hud.appendChild(audioBar);
+
   // ---------- player strip ----------
   // Reuses one <div> per player id. Built lazily — order follows GameState.
   const playerEls = new Map(); // id -> { el, name, lives, bubble }
@@ -75,7 +118,7 @@ export function mountHUD(app, sock, scene) {
     dot.style.background = `hsl(${hueFor(p.id & 7)} 70% 55%)`;
     const name = document.createElement('span');
     name.className = 'hud-name';
-    name.textContent = `P${p.id}`;
+    name.textContent = `P${p.id + 1}`;
     const lives = document.createElement('span');
     lives.className = 'hud-lives';
     lives.textContent = '♥'.repeat(Math.max(0, p.hp | 0));
@@ -132,17 +175,37 @@ export function mountHUD(app, sock, scene) {
 
   // ---------- wire ----------
   // Round counter: we don't have a round packet yet, so we synthesise the
-  // text from the active mode. Once ROUND_END events arrive we bump.
+  // text from PHASE_CHANGE transitions. wasRoundEnd guards the bump so a
+  // PLAYING transition coming from LOBBY (new match) is treated as round 1,
+  // not round 2.
   let roundNum = 1;
+  let wasRoundEnd = false;
   sock.on(OP.EVENT, (payload) => {
     if (!payload || payload.length < 1) return;
     const kind = payload[0];
     const p = payload.subarray(1);
-    if (kind === EVT_KILL && p.length >= 2) {
-      pushFeed(`P${p[0]} → P${p[1]}`);
-    } else if (kind === 4 /* ROUND_END */ && p.length >= 1) {
-      roundNum += 1;
-      round.textContent = `Round ${roundNum}`;
+    if (kind === EVT.KILL && p.length >= 2) {
+      // 0xFF in p[0] is the engine's sentinel for "no owner" — environmental
+      // deaths (flame, sudden-death wall). Rendering `P${0xff + 1}` produced
+      // bogus "P256 -> P2" lines. Show the blast glyph instead so the feed
+      // reads as "<environment> killed P2". p[1] (victim) is always a real pid.
+      const killer = p[0] === 0xff ? '💥' : `P${p[0] + 1}`;
+      pushFeed(`${killer} → P${p[1] + 1}`);
+    } else if (kind === EVT.PHASE_CHANGE && p.length >= 1) {
+      // Bump only when a NEW round actually begins (PHASE_CHANGE → PLAYING).
+      // Bumping on ROUND_END would tick to "Round N+1" after the last round
+      // of a match (the server transitions to MATCH_END instead, so there's
+      // no round N+1) and falsely advertise an upcoming round that never starts.
+      // Reset to 1 when the server bounces back to LOBBY between matches.
+      const phase = p[0];
+      if (phase === PHASE.MATCH /* PLAYING */ && wasRoundEnd) {
+        roundNum += 1;
+        round.textContent = `Round ${roundNum}`;
+      } else if (phase === PHASE.LOBBY) {
+        roundNum = 1;
+        round.textContent = `Round ${roundNum}`;
+      }
+      wasRoundEnd = (phase === PHASE.ROUND_END);
     }
   });
 

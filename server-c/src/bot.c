@@ -266,23 +266,27 @@ static const char *BOT_NAMES[8] = {
     "Boom", "Fuse", "Spark", "Blaze", "Smoke", "Char", "Frag", "Crisp"
 };
 
-/* Resolve a difficulty preference (0..2, or 3=random) into an effective
- * 0..2 level. Random uses the bot RNG so it's deterministic for a given
+/* Resolve a difficulty preference (0..3, or 4=random) into an effective
+ * 0..3 level. Random uses the bot RNG so it's deterministic for a given
  * seed but feels chaotic to the player. */
 uint8_t bot_resolve_diff(uint8_t pref) {
-    if (pref < 3) return pref;
-    return (uint8_t)(bot_rand() % 3u);
+    if (pref < 4) return pref;
+    return (uint8_t)(bot_rand() % 4u);
 }
 
 void bot_init(Game *g, uint8_t pid, uint8_t difficulty_pref) {
     if (pid >= g->nPlayers) return;
     Player *p = &g->players[pid];
     p->is_bot        = 1;
-    uint8_t pref     = (uint8_t)(difficulty_pref > 3 ? 2 : difficulty_pref);
+    /* Cap at 4 (random). Anything higher gets demoted to expert so a buggy
+     * caller can't crash the resolver or smuggle an undefined tier through. */
+    uint8_t pref     = (uint8_t)(difficulty_pref > 4 ? 2 : difficulty_pref);
     p->bot_diff_pref = pref;
     p->bot_diff      = bot_resolve_diff(pref);
     p->bot_cooldown  = 0;
     p->bot_cached_in = 0;
+    p->bot_last_tile_idx = 0xFFFF;  /* sentinel — first tick will set this */
+    p->bot_idle_ticks    = 0;
     /* Themed name; safe because BOT_NAMES entries are <= 5 chars. */
     const char *nm = BOT_NAMES[pid & 7];
     size_t n = 0;
@@ -301,23 +305,50 @@ void bot_tick(Game *g, uint8_t pid) {
     if (!p->is_bot) return;
     if (!(p->flags & PF_ALIVE)) {
         game_set_input(g, pid, 0);
+        p->bot_idle_ticks = 0;
+        p->bot_last_tile_idx = 0xFFFF;
         return;
     }
     if (g->phase != PHASE_PLAYING) {
         game_set_input(g, pid, 0);
-        return;
-    }
-
-    /* Reaction-delay: replay cached decision until the cooldown elapses.
-     * Difficulty 0 (easy) → 6 tick latency, med → 3, hard → 0. */
-    if (p->bot_cooldown > 0) {
-        p->bot_cooldown--;
-        game_set_input(g, pid, p->bot_cached_in);
+        p->bot_idle_ticks = 0;
+        p->bot_last_tile_idx = 0xFFFF;
         return;
     }
 
     int my_tx = p->x16 / TILE;
     int my_ty = p->y16 / TILE;
+
+    /* Anti-freeze tracking. Compare current tile to the one recorded at the
+     * last tick: if it changed, reset the idle counter; otherwise count up.
+     * Done BEFORE the reaction-latency early return so a bot caught in a
+     * latency loop with stale "don't move" cached input still notices the
+     * stall — at the threshold we drop the cooldown so the full decision
+     * loop re-runs and the watchdog at the bottom can inject a wiggle. */
+    {
+        uint16_t cur_idx = (uint16_t)(my_ty * MAP_W + my_tx);
+        if (cur_idx == p->bot_last_tile_idx) {
+            if (p->bot_idle_ticks < 255) p->bot_idle_ticks++;
+        } else {
+            p->bot_last_tile_idx = cur_idx;
+            p->bot_idle_ticks = 0;
+        }
+    }
+    /* 45 ticks = 1.5 s. At/above the threshold, bypass the latency cache so
+     * the bot gets a fresh decision (and a guaranteed wiggle at the end of
+     * this function) instead of replaying the same idle input. */
+    const uint8_t STUCK_TICKS = (uint8_t)(TICK_HZ * 3 / 2);
+    if (p->bot_idle_ticks >= STUCK_TICKS) {
+        p->bot_cooldown = 0;
+    }
+
+    /* Reaction-delay: replay cached decision until the cooldown elapses.
+     * Difficulty 0 (easy) → 6 tick latency, med → 3, hard/elite → 0. */
+    if (p->bot_cooldown > 0) {
+        p->bot_cooldown--;
+        game_set_input(g, pid, p->bot_cached_in);
+        return;
+    }
 
     build_danger_map(g);
 
@@ -389,12 +420,17 @@ void bot_tick(Game *g, uint8_t pid) {
                 in_bits |= DIR_BIT[dirs[bot_rand() % n_dirs]];
             }
         } else if (p->bot_diff == 1) {
-            /* Medium: head for nearest tile adjacent to a brick. */
+            /* Medium: head for nearest tile adjacent to a brick. Fallback to
+             * enemy pursuit when no bricks remain (otherwise two average bots
+             * on a brick-empty map stand still forever and the round never
+             * ends — round-end requires alive <= 1, which needs kills). */
             goal_idx = bfs_nearest_adjacent_to_brick(g);
+            if (goal_idx < 0) goal_idx = bfs_nearest_enemy_tile(g, pid);
         } else {
-            /* Hard: head for nearest enemy. Fallback to bricks if no enemy
-             * is reachable through the current empty corridors (i.e. we
-             * need to break a wall first). */
+            /* Hard + Elite: head for nearest enemy. Fallback to bricks if
+             * no enemy is reachable through the current empty corridors
+             * (i.e. we need to break a wall first). Elite's edge over Hard
+             * lives in the bomb-decision block below, not the pursuit. */
             goal_idx = bfs_nearest_enemy_tile(g, pid);
             if (goal_idx < 0) goal_idx = bfs_nearest_adjacent_to_brick(g);
         }
@@ -408,6 +444,21 @@ void bot_tick(Game *g, uint8_t pid) {
                     in_bits |= DIR_BIT[d];
                 }
             }
+        } else if (p->bot_diff > 0) {
+            /* No goal found — happens when bricks are gone AND no enemy is
+             * reachable through current corridors. Take a random walk so we
+             * don't freeze on the spot; a side-effect is that two surviving
+             * average bots will keep moving and eventually cross paths or
+             * bomb each other. */
+            uint8_t dirs[4];
+            uint8_t n_dirs = 0;
+            for (int d = 0; d < 4; d++) {
+                int nx = my_tx + DX[d], ny = my_ty + DY[d];
+                if (!walkable(g, nx, ny, my_tx, my_ty)) continue;
+                if (s_danger[IDX(nx, ny)] != 0xFF) continue;
+                dirs[n_dirs++] = (uint8_t)d;
+            }
+            if (n_dirs > 0) in_bits |= DIR_BIT[dirs[bot_rand() % n_dirs]];
         }
 
         /* Step 3: bomb placement.
@@ -443,8 +494,8 @@ void bot_tick(Game *g, uint8_t pid) {
                     }
                 }
             }
-            /* Hard: check enemy in line. */
-            if (!wants_bomb && p->bot_diff == 2) {
+            /* Hard + Elite: check enemy in line of sight. */
+            if (!wants_bomb && p->bot_diff >= 2) {
                 for (int i = 0; i < g->nPlayers; i++) {
                     if (i == pid) continue;
                     const Player *q = &g->players[i];
@@ -481,6 +532,22 @@ void bot_tick(Game *g, uint8_t pid) {
                 }
             }
 
+            /* Elite: aggressive trap-bombing. Drops a bomb whenever an enemy
+             * is reachable in BFS distance <= power+1, regardless of line of
+             * sight. The bomb breaks the intervening brick AND threatens the
+             * enemy's nearby cells, forcing them to commit to a retreat
+             * direction before we've even arrived. Still gated by the escape
+             * check below, so it won't bomb in a corridor it can't leave. */
+            if (!wants_bomb && p->bot_diff >= 3) {
+                int enemy_idx = bfs_nearest_enemy_tile(g, pid);
+                if (enemy_idx >= 0) {
+                    uint8_t edist = s_bfs_dist[enemy_idx];
+                    if (edist != 0xFF && edist <= (uint8_t)(p->power + 1)) {
+                        wants_bomb = true;
+                    }
+                }
+            }
+
             if (wants_bomb) {
                 if (skip_escape_check) {
                     in_bits |= IN_BOMB;
@@ -499,7 +566,37 @@ void bot_tick(Game *g, uint8_t pid) {
         }
     }
 
-    /* Cache + reaction-delay. */
+    /* Anti-freeze last-resort wiggle. If we've been on the same tile for
+     * >= 1.5 s AND the decision above did not produce a movement bit, pick
+     * a random walkable neighbour to break the stall. Without this a bot
+     * whose BFS goal is unreachable (e.g. all enemies are walled off and
+     * no bricks remain) sometimes settles into a no-op tick and never
+     * moves again — looks like the bot crashed to the player. */
+    if (p->bot_idle_ticks >= STUCK_TICKS
+        && !(in_bits & (IN_UP | IN_DOWN | IN_LEFT | IN_RIGHT))) {
+        uint8_t dirs[4]; uint8_t n_dirs = 0;
+        for (int d = 0; d < 4; d++) {
+            int nx = my_tx + DX[d], ny = my_ty + DY[d];
+            if (!walkable(g, nx, ny, my_tx, my_ty)) continue;
+            dirs[n_dirs++] = (uint8_t)d;
+        }
+        if (n_dirs > 0) {
+            in_bits |= DIR_BIT[dirs[bot_rand() % n_dirs]];
+        } else {
+            /* No walkable neighbour at all — boxed in by walls/bombs. Drop
+             * a bomb if any neighbour is a brick we can break our way out
+             * through; nothing else can possibly help. */
+            for (int d = 0; d < 4; d++) {
+                if (is_brick(g, my_tx + DX[d], my_ty + DY[d])) {
+                    if (p->bombs_active < p->bombs_max) in_bits |= IN_BOMB;
+                    break;
+                }
+            }
+        }
+    }
+
+    /* Cache + reaction-delay. Elite shares Expert's 0-tick latency — its
+     * edge comes from the trap-bomb decision, not raw reflex speed. */
     uint8_t latency = 0;
     if (p->bot_diff == 0) latency = 6;
     else if (p->bot_diff == 1) latency = 3;

@@ -127,6 +127,53 @@ export class FX {
     }
   }
 
+  // A brick crumbling under a blast: 14 brown rectangles spraying outward
+  // with gravity, plus a few darker dust circles that linger. Centred on
+  // the tile so it reads as "this brick just shattered" even when the
+  // flame sprite is painted on top.
+  brickBreak(tx, ty) {
+    const cx = (tx + 0.5) * TILE;
+    const cy = (ty + 0.5) * TILE;
+    const now = performance.now();
+    const palette = [0x8b4513, 0x6b3410, 0xa0522d, 0x5c2e0c]; // brick browns
+    for (let i = 0; i < 14; i++) {
+      const g = this._acquire();
+      if (!g) break;
+      const color = palette[(Math.random() * palette.length) | 0];
+      const w = rand(1.4, 2.6);
+      const h = rand(1.4, 2.6);
+      g.clear().rect(-w/2, -h/2, w, h).fill({ color });
+      g.x = cx + rand(-2, 2);
+      g.y = cy + rand(-2, 2);
+      // Outward spray — full 360° so chain destruction reads as omnidirectional.
+      const ang = Math.random() * Math.PI * 2;
+      const sp = rand(0.04, 0.12);
+      this.active.push({
+        g, born: now, life: rand(380, 560),
+        vx: Math.cos(ang) * sp,
+        vy: Math.sin(ang) * sp,
+        gravity: GRAVITY,
+        kind: 'shard', color, size: Math.max(w, h), alpha0: 1,
+      });
+    }
+    // Dust haze: 6 grey particles that hang briefly.
+    for (let i = 0; i < 6; i++) {
+      const g = this._acquire();
+      if (!g) break;
+      const size = rand(2.2, 3.4);
+      g.clear().circle(0, 0, size).fill({ color: 0x5a4a3a });
+      g.x = cx + rand(-4, 4);
+      g.y = cy + rand(-4, 4);
+      this.active.push({
+        g, born: now, life: rand(420, 640),
+        vx: rand(-0.015, 0.015),
+        vy: rand(-0.04, -0.01),
+        gravity: 0,
+        kind: 'dust', color: 0x5a4a3a, size, alpha0: 0.55,
+      });
+    }
+  }
+
   // Tiny puff under a moving player — 8 low-velocity dust particles.
   dust(tx, ty) {
     const cx = (tx + 0.5) * TILE;
@@ -149,22 +196,86 @@ export class FX {
     }
   }
 
-  // Pulsing aura under a pickup so it's hard to miss. We register it as a
-  // long-lived particle that fades in/out repeatedly — the pulse comes
-  // from the size update in step().
-  pickupGlow(tx, ty, kind) {
-    const g = this._acquire();
-    if (!g) return;
-    const color = PICKUP_COLORS[kind & 0x0f] || 0xffffff;
-    const r = TILE * 0.45;
-    g.clear().circle(0, 0, r).fill({ color, alpha: 0.6 });
-    g.x = (tx + 0.5) * TILE;
-    g.y = (ty + 0.5) * TILE;
-    this.active.push({
-      g, born: performance.now(), life: 1200,
-      vx: 0, vy: 0, gravity: 0,
-      kind: 'pulse', color, size: r, alpha0: 0.6,
-    });
+  // A pickup caught in a blast: a quick char/smoke puff at the pickup's
+  // tile, no flying icon to the HUD (nobody benefited). Real (player-taken)
+  // pickups deliberately have no FX — sound-only feedback, the HUD strip
+  // already tracks counts.
+  pickupBurn(tx, ty, kind) {
+    const cx = (tx + 0.5) * TILE;
+    const cy = (ty + 0.5) * TILE;
+    const now = performance.now();
+    // Charred-orange center disc that shrinks quickly.
+    const fg = this._acquire();
+    if (fg) {
+      fg.clear();
+      fg.circle(0, 0, TILE * 0.45).fill({ color: 0xff5511 });
+      fg.x = cx; fg.y = cy;
+      this.active.push({
+        g: fg, born: now, life: 260,
+        vx: 0, vy: 0, gravity: 0,
+        kind: 'flash', color: 0xff5511, size: TILE * 0.45, alpha0: 0.85,
+      });
+    }
+    // Smoke puff: 12 grey particles drifting up.
+    const palette = [0x444444, 0x333333, 0x6a5a4a];
+    for (let i = 0; i < 12; i++) {
+      const g = this._acquire();
+      if (!g) break;
+      const color = palette[(Math.random() * palette.length) | 0];
+      const size = rand(1.2, 2.4);
+      g.clear().circle(0, 0, size).fill({ color });
+      g.x = cx + rand(-3, 3);
+      g.y = cy + rand(-3, 3);
+      this.active.push({
+        g, born: now, life: rand(420, 620),
+        vx: rand(-0.02, 0.02),
+        vy: rand(-0.07, -0.03),
+        gravity: 0,
+        kind: 'spark', color, size, alpha0: 0.6,
+      });
+    }
+    void kind;
+  }
+
+  // A player caught in a blast: thicker fire-burst centered on the victim.
+  // Visually distinct from generic `kill` so flame-deaths read differently
+  // from sudden-death-wall deaths or other environmental kills.
+  playerBurn(tx, ty, color = 0xff3344) {
+    const cx = (tx + 0.5) * TILE;
+    const cy = (ty + 0.5) * TILE;
+    const now = performance.now();
+    // Wide orange flash that fades over ~500 ms.
+    const fg = this._acquire();
+    if (fg) {
+      fg.clear();
+      fg.circle(0, 0, TILE * 0.7).fill({ color: 0xffaa33 });
+      fg.x = cx; fg.y = cy;
+      this.active.push({
+        g: fg, born: now, life: 500,
+        vx: 0, vy: 0, gravity: 0,
+        kind: 'flash', color: 0xffaa33, size: TILE * 0.7, alpha0: 1,
+      });
+    }
+    // Radial fire embers + smoke — 16 particles biased upward.
+    for (let i = 0; i < 16; i++) {
+      const g = this._acquire();
+      if (!g) break;
+      const a = (i / 16) * Math.PI * 2 + rand(-0.2, 0.2);
+      const speed = rand(0.06, 0.14);
+      const ember = Math.random() < 0.7;
+      const c = ember ? (Math.random() < 0.5 ? 0xff6622 : 0xffcc55) : 0x555555;
+      const size = rand(1.4, 2.6);
+      g.clear().circle(0, 0, size).fill({ color: c });
+      g.x = cx; g.y = cy;
+      this.active.push({
+        g, born: now, life: rand(450, 620),
+        vx: Math.cos(a) * speed,
+        vy: Math.sin(a) * speed - 0.04,  // bias up
+        gravity: ember ? GRAVITY * 0.5 : 0,
+        kind: 'spark', color: c, size, alpha0: 0.95,
+      });
+    }
+    void color;
   }
 
   // Expanding+fading ring on a kill.
@@ -268,19 +379,18 @@ export class FX {
           p.g.alpha = (1 - u) * p.alpha0;
           p.g.scale.set(1 + u * 0.5);
           break;
-        case 'pulse': {
-          // Two-cycle pulse over its life so the pickup throbs.
-          const phase = (Math.sin(u * Math.PI * 4) + 1) * 0.5;
-          p.g.scale.set(0.85 + phase * 0.35);
-          p.g.alpha = (0.35 + phase * 0.45) * (1 - u * 0.5);
-          break;
-        }
         case 'ring':
           p.g.scale.set(0.3 + u * 3.0);
           p.g.alpha = (1 - u) * p.alpha0;
           break;
         case 'confetti':
           p.g.alpha = u < 0.85 ? p.alpha0 : (1 - u) / 0.15 * p.alpha0;
+          break;
+        case 'shard':
+          // Brick chip: tumble (cheap rotation derived from age, no spin
+          // field needed) and fade out over the last third of life.
+          p.g.rotation = u * Math.PI * 2;
+          p.g.alpha = u < 0.7 ? p.alpha0 : (1 - u) / 0.3 * p.alpha0;
           break;
       }
     }

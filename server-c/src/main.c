@@ -89,9 +89,43 @@ static void broadcast_lobby_roster(Server *s, const Game *g) {
     if (n) net_broadcast(s, buf, n);
 }
 
+/* Count connected (handshaken + HELLO'd, non-gone, non-bot) human players. */
+static int count_connected_humans(const Server *s, const Game *g) {
+    int n = 0;
+    for (int i = 0; i < NET_MAX_CLIENTS; i++) {
+        const Client *c = &s->clients[i];
+        if (!c->in_use || !c->got_hello) continue;
+        if (c->pid >= g->nPlayers) continue;
+        const Player *p = &g->players[c->pid];
+        if (p->gone || p->is_bot) continue;
+        n++;
+    }
+    return n;
+}
+
+/* If a match is running with zero connected humans, terminate it: reset the
+ * engine to a fresh LOBBY so any spectator (host display) and the next human
+ * to connect get a clean room rather than bots-vs-bots that nobody is
+ * watching or controlling. Re-seeds the map so the next round isn't a copy. */
+static void maybe_terminate_unattended_match(Server *s, Game *g) {
+    if (g->phase == PHASE_LOBBY) return;
+    if (count_connected_humans(s, g) > 0) return;
+    uint32_t new_seed = g->seed ^ ((uint32_t)g->tick + 0x9e3779b9u);
+    if (new_seed == 0) new_seed = 1;
+    uint8_t mode = g->mode;
+    game_init(g, mode, new_seed);
+    /* game_init wiped the event queue; notify spectators explicitly so the
+     * host display can swap from match HUD back to "WAITING FOR PLAYERS". */
+    uint8_t buf[8];
+    size_t n = proto_event_phase_change(PHASE_LOBBY, 0, buf);
+    if (n) net_broadcast(s, buf, n);
+    fprintf(stderr, "[match] no humans left — terminated, reset to LOBBY\n");
+}
+
 /* Disconnect wrapper: in LOBBY, mark the human's slot gone so the roster
  * stops showing them. Outside LOBBY we keep the existing zombie behaviour
- * (the engine treats the player as still present but with zeroed input). */
+ * (the engine treats the player as still present but with zeroed input) UNTIL
+ * the last human leaves — then we terminate the match. */
 static void client_disconnect(Server *s, Game *g, int idx) {
     if (idx < 0 || idx >= NET_MAX_CLIENTS) return;
     Client *c = &s->clients[idx];
@@ -111,6 +145,11 @@ static void client_disconnect(Server *s, Game *g, int idx) {
             game_remove_slot(g, pid);
             broadcast_lobby_roster(s, g);
         }
+    }
+    /* Outside LOBBY (countdown/playing/round-end/match-end), check if any
+     * humans are still attached. If not, terminate the unattended match. */
+    if (!phase_was_lobby) {
+        maybe_terminate_unattended_match(s, g);
     }
 }
 
@@ -310,6 +349,31 @@ static void on_client_readable(Server *s, Game *g, int idx) {
         }
         c->handshaken = 1;
         c->rxlen = 0;
+        /* Force the next broadcast STATE to be a full-map keyframe so this
+         * newly-attached client paints tiles immediately. Without this, a
+         * scene that mounts between keyframes (every 30 ticks = 1 s) shows
+         * empty floor until the next keyframe — and async atlas loading can
+         * push the scene mount past that window entirely, leaving the player
+         * staring at blank tiles for several seconds. */
+        g->dirty_lo = 0;
+        g->dirty_hi = MAP_W * MAP_H;
+        /* Push the current phase to the new client. Without this, a tab that
+         * opens after a match has started has no way to know — the server only
+         * emits PHASE_CHANGE on transitions. The lobby UI uses this to grey
+         * out bot controls (LOBBY_CMD is silently ignored outside LOBBY). */
+        {
+            uint8_t buf[8];
+            size_t n = proto_event_phase_change(g->phase, 0, buf);
+            if (n) net_send(c, buf, n);
+        }
+        /* Send an initial LOBBY_ROSTER snapshot so the lobby UI populates
+         * immediately on connect, before the user does anything. Only valid
+         * in LOBBY (proto_event_lobby_roster reflects pre-match roster). */
+        if (g->phase == PHASE_LOBBY) {
+            uint8_t buf[256];
+            size_t n = proto_event_lobby_roster(g, buf, sizeof(buf));
+            if (n) net_send(c, buf, n);
+        }
         return;
     }
 
@@ -345,10 +409,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-d") && i + 1 < argc) {
             g_bot_diff = atoi(argv[++i]);
             if (g_bot_diff < 0) g_bot_diff = 0;
-            if (g_bot_diff > 3) g_bot_diff = 3;  /* 3 = random per round */
+            if (g_bot_diff > 4) g_bot_diff = 4;  /* 4 = random per round */
         }
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            fprintf(stderr, "usage: %s [-p PORT] [-m MODE 0..3] [-s SEED] [-b N|auto] [-d 0..2]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-p PORT] [-m MODE 0..3] [-s SEED] [-b N|auto] [-d 0..4]\n", argv[0]);
             return 0;
         }
     }
@@ -438,10 +502,21 @@ int main(int argc, char **argv) {
                 for (uint8_t pid = 0; pid < g.nPlayers; pid++) {
                     if (bot_is_bot(&g, pid)) bot_tick(&g, pid);
                 }
+                uint8_t prev_phase = g.phase;
                 game_tick(&g);
                 emit_events(&s, &g);
                 size_t slen = proto_state(&g, state_buf);
                 net_broadcast(&s, state_buf, slen);
+                /* On entry into LOBBY (post-MATCH_END), the engine cleared
+                 * each human's ready flag but the event queue only carries the
+                 * PHASE_CHANGE. Without a fresh LOBBY_ROSTER the client's
+                 * re-mounted ready overlay reads its stale cached roster
+                 * (humans appearing ready=true from the pre-match snapshot)
+                 * and shows "Waiting for 0 players to ready up" while the
+                 * server is still waiting on the human. Push the truth. */
+                if (prev_phase != PHASE_LOBBY && g.phase == PHASE_LOBBY) {
+                    broadcast_lobby_roster(&s, &g);
+                }
             } else {
                 int idx = net_find_by_fd(&s, fd);
                 if (idx < 0) {

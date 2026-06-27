@@ -11,10 +11,11 @@
 // URL pre-fill: ?name=alice&color=3&mode=1 (intended for QR-code joins).
 // QUICK JOIN: picks a fun random name and emits HELLO immediately.
 
-import { OP, EVT, LOBBY_CMD } from '../../shared/opcodes.js';
+import { OP, EVT, PHASE, LOBBY_CMD } from '../../shared/opcodes.js';
 import { MODE } from '../../shared/modes.js';
 import { read as readScores } from '../util/session_scores.js';
 import { parseLobbyRoster, renderRoster, sendLobbyCmd } from './roster.js';
+import { AMBIANCES, THEME_PREF_KEY, getThemePref, setThemePref } from '../game/ambiance.js';
 
 const COLORS = [
   '#e74c3c', '#3498db', '#2ecc71', '#f1c40f',
@@ -128,6 +129,33 @@ export function showLobby(sock, onJoin) {
   }
   card.appendChild(mode);
 
+  // ---- Theme (level ambiance) select ----
+  // Pure-visual choice: tints the tile sprites per round (see ambiance.js).
+  // Defaults to 'random' which keeps the existing per-round derivation; any
+  // specific theme pins every round of the match to that look. Persisted to
+  // localStorage so it survives the post-match reload — scene.js reads the
+  // same key when picking the per-round ambiance.
+  const labelTheme = document.createElement('label');
+  labelTheme.textContent = 'Level theme';
+  card.appendChild(labelTheme);
+  const theme = document.createElement('select');
+  theme.className = 'lobby-mode';
+  {
+    const optRand = document.createElement('option');
+    optRand.value = 'random';
+    optRand.textContent = '🎲 Random each round';
+    theme.appendChild(optRand);
+    for (const a of AMBIANCES) {
+      const o = document.createElement('option');
+      o.value = a.name;
+      o.textContent = a.label;
+      theme.appendChild(o);
+    }
+  }
+  theme.value = getThemePref();  /* 'random' on first visit, persisted thereafter */
+  card.appendChild(theme);
+  theme.addEventListener('change', () => setThemePref(theme.value));
+
   // ---- Practice vs AI toggle ----
   const aiRow = document.createElement('label');
   aiRow.className = 'lobby-toggle';
@@ -158,7 +186,10 @@ export function showLobby(sock, onJoin) {
   addBot.textContent = '+ ADD BOT';
   const levelSel = document.createElement('select');
   levelSel.className = 'bot-level';
-  for (const [v, lab] of [[0, 'Stupid'], [1, 'Average'], [2, 'Expert'], [3, 'Random']]) {
+  // 0..3 are fixed tiers (stupid/avg/expert/elite); 4 asks the server to
+  // re-roll the tier at each round start. Elite is the new top — trap-bombs
+  // enemies within `power+1` BFS distance without needing line of sight.
+  for (const [v, lab] of [[0, 'Stupid'], [1, 'Average'], [2, 'Expert'], [3, 'Elite'], [4, 'Random']]) {
     const o = document.createElement('option');
     o.value = String(v); o.textContent = lab;
     if (v === 1) o.selected = true;
@@ -173,6 +204,12 @@ export function showLobby(sock, onJoin) {
   addBot.addEventListener('click', () => {
     const lv = parseInt(levelSel.value, 10) | 0;
     sendLobbyCmd(sock, LOBBY_CMD.ADD_BOT, lv);
+    // Immediate visual feedback — the LOBBY_ROSTER round-trip is ~1 frame
+    // but a brief flash confirms the click landed even on a laggy link, and
+    // makes "is the server actually responding?" debuggable at a glance.
+    addBot.classList.remove('bot-add-flash');
+    void addBot.offsetWidth;
+    addBot.classList.add('bot-add-flash');
   });
   clearBots.addEventListener('click', () => {
     sendLobbyCmd(sock, LOBBY_CMD.REMOVE_ALL_BOTS);
@@ -263,13 +300,41 @@ export function showLobby(sock, onJoin) {
 
   // LOBBY_ROSTER (EVENT kind 8) is the source of truth for who's in the room.
   // It carries names, colours, ready bits, and bot flags — none of which are
-  // in STATE. The server emits it on every join / leave / ready / bot toggle.
-  const unsubEvt = sock.on(OP.EVENT, (payload) => {
+  // in STATE. The server emits it on every join / leave / ready / bot toggle
+  // AND once on WS handshake (so the lobby populates with existing players).
+  function applyRoster(payload) {
     if (!payload || payload.length < 2) return;
     if (payload[0] !== EVT.LOBBY_ROSTER) return;
     const roster = parseLobbyRoster(payload);
     if (roster) renderRoster(rosterHost, roster, -1, sock);
-  });
+  }
+  // PHASE_CHANGE: outside LOBBY, the server silently drops LOBBY_CMD frames
+  // (ADD_BOT / REMOVE_BOT / SET_WINS_TARGET), which would otherwise look like
+  // a broken button. Disable the bot controls and show what's happening.
+  function applyPhase(phase) {
+    const inLobby = phase === PHASE.LOBBY;
+    addBot.disabled = !inLobby;
+    clearBots.disabled = !inLobby;
+    levelSel.disabled = !inLobby;
+    goalSel.disabled = !inLobby;
+    addBot.classList.toggle('bot-add-locked', !inLobby);
+    if (!inLobby) {
+      rosterHost.classList.add('roster-empty');
+      rosterHost.textContent = 'Match in progress — JOIN to play the next round';
+    }
+  }
+  function applyEvent(payload) {
+    if (!payload || payload.length < 1) return;
+    if (payload[0] === EVT.LOBBY_ROSTER) return applyRoster(payload);
+    if (payload[0] === EVT.PHASE_CHANGE && payload.length >= 2) return applyPhase(payload[1]);
+  }
+  // Replay cached frames — the server-sent initial PHASE_CHANGE + LOBBY_ROSTER
+  // likely arrived during the welcome splash before this handler existed.
+  if (typeof sock.getLast === 'function') {
+    applyEvent(sock.getLast(OP.EVENT, EVT.PHASE_CHANGE));
+    applyEvent(sock.getLast(OP.EVENT, EVT.LOBBY_ROSTER));
+  }
+  const unsubEvt = sock.on(OP.EVENT, applyEvent);
 
   const unsubWelcome = sock.on(OP.WELCOME, (payload) => {
     if (!payload || payload.length < 1) return;

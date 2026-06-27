@@ -164,40 +164,165 @@ function roundedRect(c, x, y, w, h, rad, r, g, b, a = 255) {
 const T = 32;
 
 // 32x32 tiles in a 4x4 grid = 128x128 atlas.
+//
+// Layout: rows are tile kinds, columns are per-cell variants. world.js picks
+// a variant per cell via a stable hash of (tx, ty, seed) so the in-game arena
+// looks varied (different brick weaves, different floor wear, different wall
+// constructions side by side) without flickering between STATE deltas.
+//
+//   row 0  EMPTY  (ground floor): smooth · cracked · cobble · checker
+//   row 1  WALL   (unbreakable):  riveted-plate · stonework · hex-panel · pillar
+//   row 2  BRICK  (breakable):    staggered · single-cracked · stacked · crate
+//   row 3  RUBBLE (broken brick): chunky · scattered · smouldering · ashen
 function makeTiles() {
   const C = 4, R = 4;
   const c = makeCanvas(T*C, T*R);
-  // --- (0,0) EMPTY: dark stone floor with a subtle diamond pattern ---
+
+  // Drawing helpers expressed as functions of an origin so each variant
+  // can target its own (col, row) cell without copy-pasting offsets.
+  const at = (col, row) => ({ ox: col * T, oy: row * T });
+
+  // ============================================================
+  // Row 0 — EMPTY (ground)
+  // ============================================================
+  // v0: smooth dark stone — the original "diamond dots" floor.
   {
-    const ox = 0, oy = 0;
+    const { ox, oy } = at(0, 0);
     vGradient(c, ox, oy, T, T, [34, 32, 40], [26, 24, 32]);
-    // crosshatch dots for floor texture
     for (let j = 0; j < T; j += 4) for (let i = 0; i < T; i += 4) {
       const off = ((j >> 2) & 1) ? 2 : 0;
       blendPx(c, ox + i + off, oy + j + 2, 60, 58, 70, 120);
     }
-    // very faint vignette on edges
     bevel(c, ox, oy, T, T, [80, 80, 100, 30], [0, 0, 0, 60]);
   }
-  // --- (1,0) WALL: gray metallic block with rivets and bevel ---
+  // v1: cracked stone — two diagonal hairline cracks.
   {
-    const ox = T, oy = 0;
+    const { ox, oy } = at(1, 0);
+    vGradient(c, ox, oy, T, T, [38, 36, 44], [24, 22, 30]);
+    // base speckle
+    for (let n = 0; n < 30; n++) {
+      const sx = (n * 17) % T, sy = (n * 11) % T;
+      blendPx(c, ox + sx, oy + sy, 80, 78, 92, 60);
+    }
+    // crack 1: top-left → bottom-right
+    for (let i = 4; i < T - 4; i++) {
+      const j = (i * 0.65) | 0;
+      blendPx(c, ox + i, oy + 4 + j, 10, 8, 14, 180);
+      blendPx(c, ox + i, oy + 5 + j, 25, 22, 32, 120);
+    }
+    // crack 2: shorter branch
+    for (let i = 10; i < 22; i++) {
+      const j = ((i - 10) * 0.4) | 0;
+      blendPx(c, ox + i, oy + 22 - j, 10, 8, 14, 160);
+    }
+    bevel(c, ox, oy, T, T, [80, 80, 100, 30], [0, 0, 0, 60]);
+  }
+  // v2: cobble — irregular pebbles packed.
+  {
+    const { ox, oy } = at(2, 0);
+    vGradient(c, ox, oy, T, T, [32, 30, 38], [22, 20, 28]);
+    const pebbles = [
+      [3, 3, 7], [12, 4, 6], [22, 3, 8], [5, 12, 6], [14, 13, 7],
+      [24, 14, 6], [4, 22, 7], [13, 23, 6], [22, 23, 7], [27, 26, 4],
+    ];
+    for (const [px, py, pr] of pebbles) {
+      softCircle(c, ox + px, oy + py, pr * 0.5, 78, 76, 88);
+      softCircle(c, ox + px - 1, oy + py - 1, pr * 0.3, 130, 128, 142);
+    }
+    bevel(c, ox, oy, T, T, [80, 80, 100, 30], [0, 0, 0, 60]);
+  }
+  // v3: checker — alternating 8px tiles, subtle.
+  {
+    const { ox, oy } = at(3, 0);
+    vGradient(c, ox, oy, T, T, [34, 32, 40], [26, 24, 32]);
+    for (let j = 0; j < T; j += 8) for (let i = 0; i < T; i += 8) {
+      const dark = (((i >> 3) + (j >> 3)) & 1) === 0;
+      const col = dark ? [44, 42, 52] : [28, 26, 34];
+      fillRect(c, ox + i + 1, oy + j + 1, 6, 6, col[0], col[1], col[2], 255);
+      bevel(c, ox + i + 1, oy + j + 1, 6, 6, [255, 255, 255, 25], [0, 0, 0, 40]);
+    }
+    bevel(c, ox, oy, T, T, [80, 80, 100, 30], [0, 0, 0, 60]);
+  }
+
+  // ============================================================
+  // Row 1 — WALL (unbreakable)
+  // ============================================================
+  // v0: riveted metallic plate — the original.
+  {
+    const { ox, oy } = at(0, 1);
     vGradient(c, ox, oy, T, T, [150, 152, 168], [96, 98, 116]);
     bevel(c, ox, oy, T, T, [255, 255, 255, 140], [0, 0, 0, 160]);
-    // inner panel line
     strokeRect(c, ox + 3, oy + 3, T - 6, T - 6, 70, 72, 90, 120);
-    // rivets at corners
     for (const [rx, ry] of [[6, 6], [T-7, 6], [6, T-7], [T-7, T-7]]) {
       softCircle(c, ox+rx, oy+ry, 2.2, 60, 62, 78);
       softCircle(c, ox+rx-1, oy+ry-1, 1.1, 220, 222, 235);
     }
-    // diagonal highlight
     for (let i = 0; i < T - 8; i++) blendPx(c, ox + 4 + i, oy + 5, 255, 255, 255, 35);
   }
-  // --- (2,0) BRICK: staggered red/orange bricks ---
+  // v1: stonework — large mortared blocks (2 rows × 3 stones offset).
   {
-    const ox = 2*T, oy = 0;
-    fillRect(c, ox, oy, T, T, 60, 30, 18); // mortar background
+    const { ox, oy } = at(1, 1);
+    fillRect(c, ox, oy, T, T, 40, 38, 50);  // mortar
+    const stones = [
+      { x: 1,  y: 1,  w: 14, h: 14 },
+      { x: 17, y: 1,  w: 14, h: 14 },
+      { x: 1,  y: 17, w: 9,  h: 14 },
+      { x: 12, y: 17, w: 14, h: 14 },
+      { x: 28, y: 17, w: 3,  h: 14 },
+    ];
+    for (const s of stones) {
+      vGradient(c, ox + s.x, oy + s.y, s.w, s.h, [140, 140, 156], [88, 88, 106]);
+      bevel(c, ox + s.x, oy + s.y, s.w, s.h, [255, 255, 255, 130], [0, 0, 0, 150]);
+    }
+    bevel(c, ox, oy, T, T, [255, 255, 255, 60], [0, 0, 0, 120]);
+  }
+  // v2: hex panel — octagonal inset on plate.
+  {
+    const { ox, oy } = at(2, 1);
+    vGradient(c, ox, oy, T, T, [140, 142, 158], [88, 90, 108]);
+    bevel(c, ox, oy, T, T, [255, 255, 255, 130], [0, 0, 0, 160]);
+    // hex outline
+    const cx = ox + T/2, cy = oy + T/2, r = 11;
+    for (let a = 0; a < 6; a++) {
+      const a0 = (a / 6) * Math.PI * 2, a1 = ((a + 1) / 6) * Math.PI * 2;
+      const x0 = cx + Math.cos(a0) * r, y0 = cy + Math.sin(a0) * r;
+      const x1 = cx + Math.cos(a1) * r, y1 = cy + Math.sin(a1) * r;
+      // simple line via DDA
+      const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) | 0;
+      for (let s = 0; s <= steps; s++) {
+        const t = steps ? s / steps : 0;
+        const xi = (x0 + (x1 - x0) * t) | 0;
+        const yi = (y0 + (y1 - y0) * t) | 0;
+        blendPx(c, xi, yi, 40, 42, 60, 200);
+        blendPx(c, xi, yi + 1, 240, 240, 250, 90);
+      }
+    }
+    softCircle(c, cx, cy, 2, 220, 222, 235);
+  }
+  // v3: pillar — vertical highlight stripe, rounded edges.
+  {
+    const { ox, oy } = at(3, 1);
+    vGradient(c, ox, oy, T, T, [60, 60, 78], [40, 40, 56]);
+    // central pillar shaft
+    vGradient(c, ox + 6, oy, 20, T, [180, 180, 200], [120, 120, 140]);
+    // bright central highlight
+    for (let j = 0; j < T; j++) blendPx(c, ox + 13, oy + j, 255, 255, 255, 90);
+    for (let j = 0; j < T; j++) blendPx(c, ox + 14, oy + j, 255, 255, 255, 60);
+    // capital + base bands
+    fillRect(c, ox + 4, oy, T - 8, 3, 70, 72, 90, 255);
+    fillRect(c, ox + 4, oy + T - 3, T - 8, 3, 70, 72, 90, 255);
+    bevel(c, ox + 4, oy, T - 8, 3, [255, 255, 255, 120], [0, 0, 0, 80]);
+    bevel(c, ox + 4, oy + T - 3, T - 8, 3, [255, 255, 255, 120], [0, 0, 0, 80]);
+    bevel(c, ox, oy, T, T, [255, 255, 255, 80], [0, 0, 0, 140]);
+  }
+
+  // ============================================================
+  // Row 2 — BRICK (breakable)
+  // ============================================================
+  // v0: classic staggered red brick wall — the original.
+  {
+    const { ox, oy } = at(0, 2);
+    fillRect(c, ox, oy, T, T, 60, 30, 18);
     const rows = [
       { y: 1,  h: 7,  off: 0 },
       { y: 9,  h: 7,  off: 8 },
@@ -206,24 +331,78 @@ function makeTiles() {
     ];
     for (const row of rows) {
       for (let bx = -16 + row.off; bx < T; bx += 16) {
-        const x0 = ox + bx + 1;
-        const w  = 14;
+        const x0 = ox + bx + 1, w = 14;
         if (x0 + w > ox + T) continue;
         vGradient(c, x0, oy + row.y, w, row.h, [210, 110, 60], [170, 70, 35]);
         bevel(c, x0, oy + row.y, w, row.h, [255, 200, 150, 120], [40, 12, 6, 120]);
-        // a couple of darker speckles per brick
         blendPx(c, x0 + 3, oy + row.y + 2, 120, 50, 25, 130);
         blendPx(c, x0 + 9, oy + row.y + 4, 120, 50, 25, 100);
       }
     }
   }
-  // --- (3,0) RUBBLE: cracked brick remains over a dark hole ---
+  // v1: single large cracked brick.
   {
-    const ox = 3*T, oy = 0;
+    const { ox, oy } = at(1, 2);
+    fillRect(c, ox, oy, T, T, 50, 24, 14);
+    vGradient(c, ox + 2, oy + 2, T - 4, T - 4, [210, 110, 60], [160, 65, 30]);
+    bevel(c, ox + 2, oy + 2, T - 4, T - 4, [255, 200, 150, 150], [40, 12, 6, 160]);
+    // fracture line — jagged across the face
+    const pts = [[5, 8], [10, 14], [16, 12], [22, 17], [27, 20]];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [x0, y0] = pts[i], [x1, y1] = pts[i + 1];
+      const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const xi = ox + ((x0 + (x1 - x0) * t) | 0);
+        const yi = oy + ((y0 + (y1 - y0) * t) | 0);
+        blendPx(c, xi, yi, 40, 18, 8, 220);
+        blendPx(c, xi, yi + 1, 80, 36, 16, 120);
+      }
+    }
+    // a chip out of the corner
+    fillRect(c, ox + T - 6, oy + T - 6, 4, 4, 70, 30, 18, 255);
+  }
+  // v2: stacked headers — small bricks in tight rows, no offset.
+  {
+    const { ox, oy } = at(2, 2);
+    fillRect(c, ox, oy, T, T, 55, 26, 16);
+    for (let j = 1; j < T - 1; j += 6) {
+      for (let i = 1; i < T - 1; i += 6) {
+        vGradient(c, ox + i, oy + j, 5, 5, [220, 120, 70], [170, 75, 38]);
+        bevel(c, ox + i, oy + j, 5, 5, [255, 200, 150, 130], [40, 12, 6, 110]);
+      }
+    }
+  }
+  // v3: crate — wood plank with iron bands. Reads as "destructible".
+  {
+    const { ox, oy } = at(3, 2);
+    vGradient(c, ox, oy, T, T, [150, 100, 60], [110, 70, 40]);
+    // plank lines (horizontal grain)
+    for (let j = 4; j < T; j += 8) {
+      for (let i = 0; i < T; i++) blendPx(c, ox + i, oy + j, 60, 40, 20, 130);
+    }
+    // vertical board separator
+    for (let j = 0; j < T; j++) blendPx(c, ox + T/2, oy + j, 60, 40, 20, 140);
+    // iron bands top and bottom
+    fillRect(c, ox, oy, T, 3, 70, 70, 80);
+    fillRect(c, ox, oy + T - 3, T, 3, 70, 70, 80);
+    bevel(c, ox, oy, T, 3, [200, 200, 210, 160], [0, 0, 0, 140]);
+    bevel(c, ox, oy + T - 3, T, 3, [200, 200, 210, 160], [0, 0, 0, 140]);
+    // corner rivets
+    for (const [rx, ry] of [[3, 1], [T-4, 1], [3, T-2], [T-4, T-2]]) {
+      softCircle(c, ox+rx, oy+ry, 1.4, 30, 30, 40);
+    }
+    bevel(c, ox, oy, T, T, [255, 220, 180, 100], [0, 0, 0, 120]);
+  }
+
+  // ============================================================
+  // Row 3 — RUBBLE (post-brick)
+  // ============================================================
+  // v0: chunky — the original cracked-brick remains.
+  {
+    const { ox, oy } = at(0, 3);
     vGradient(c, ox, oy, T, T, [70, 50, 38], [40, 28, 20]);
-    // dark crater
     radial(c, ox + T/2, oy + T/2, 12, [10, 6, 4], [50, 32, 20]);
-    // chunks scattered around
     const chunks = [[5, 5, 6, 5], [22, 4, 7, 4], [3, 22, 8, 6], [22, 23, 6, 5], [13, 25, 6, 4], [25, 14, 4, 5]];
     for (const [x, y, w, h] of chunks) {
       vGradient(c, ox + x, oy + y, w, h, [200, 100, 55], [120, 50, 25]);
@@ -231,35 +410,60 @@ function makeTiles() {
     }
     bevel(c, ox, oy, T, T, [0,0,0,0], [0, 0, 0, 100]);
   }
-  // --- Rows 1..3: 12 floor variants ---
-  const floorPalettes = [
-    [[58, 78, 60], [40, 58, 44]],   // mossy green
-    [[78, 90, 64], [54, 68, 46]],   // dry grass
-    [[72, 74, 96], [50, 52, 76]],   // cold stone
-    [[92, 92, 110], [66, 66, 88]],  // pale stone
-    [[110, 78, 56], [78, 54, 36]],  // sandy
-    [[120, 92, 64], [86, 64, 42]],  // dirt
-    [[80, 68, 92], [56, 46, 70]],   // dusk
-    [[94, 76, 102], [70, 54, 82]],  // violet stone
-    [[58, 78, 84], [40, 58, 64]],   // teal
-    [[100, 60, 60], [76, 40, 44]],  // burnt
-    [[64, 80, 92], [44, 58, 70]],   // blue-grey
-    [[80, 88, 64], [56, 64, 44]],   // olive
-  ];
-  for (let i = 0; i < 12; i++) {
-    const col = i % C, row = 1 + Math.floor(i / C);
-    const [top, bot] = floorPalettes[i];
-    const ox = col*T, oy = row*T;
-    vGradient(c, ox, oy, T, T, top, bot);
-    // subtle speckle for texture
-    for (let n = 0; n < 24; n++) {
-      const sx = (i * 13 + n * 7) % T;
-      const sy = (i * 11 + n * 17) % T;
-      blendPx(c, ox + sx, oy + sy, 255, 255, 255, 28);
+  // v1: scattered — many small fragments around a shallow pit.
+  {
+    const { ox, oy } = at(1, 3);
+    vGradient(c, ox, oy, T, T, [62, 44, 32], [36, 24, 18]);
+    radial(c, ox + 14, oy + 16, 9, [16, 10, 6], [50, 30, 20]);
+    const frags = [];
+    for (let n = 0; n < 14; n++) {
+      const fx = (n * 13 + 3) % (T - 4) + 2;
+      const fy = (n * 19 + 5) % (T - 4) + 2;
+      frags.push([fx, fy, 2 + (n & 1), 2 + ((n >> 1) & 1)]);
     }
-    // border bevel
-    bevel(c, ox, oy, T, T, [255, 255, 255, 50], [0, 0, 0, 90]);
+    for (const [x, y, w, h] of frags) {
+      vGradient(c, ox + x, oy + y, w, h, [210, 110, 60], [140, 60, 30]);
+      bevel(c, ox + x, oy + y, w, h, [255, 200, 150, 120], [30, 10, 5, 150]);
+    }
+    bevel(c, ox, oy, T, T, [0,0,0,0], [0, 0, 0, 100]);
   }
+  // v2: smouldering — embers on dark debris.
+  {
+    const { ox, oy } = at(2, 3);
+    vGradient(c, ox, oy, T, T, [50, 30, 22], [24, 14, 10]);
+    radial(c, ox + T/2, oy + T/2, 13, [8, 4, 2], [40, 20, 12]);
+    // chunks
+    const chunks = [[6, 6, 6, 4], [20, 7, 6, 5], [4, 20, 7, 5], [21, 22, 7, 5]];
+    for (const [x, y, w, h] of chunks) {
+      vGradient(c, ox + x, oy + y, w, h, [110, 60, 30], [60, 28, 14]);
+      bevel(c, ox + x, oy + y, w, h, [180, 110, 60, 120], [20, 8, 4, 160]);
+    }
+    // ember glow dots
+    for (const [px, py, rr] of [[10, 14, 2], [18, 11, 1.5], [14, 22, 1.8], [22, 18, 1.5]]) {
+      softCircle(c, ox + px, oy + py, rr + 1, 60, 24, 8);
+      softCircle(c, ox + px, oy + py, rr, 255, 180, 60);
+      softCircle(c, ox + px, oy + py, rr * 0.5, 255, 240, 200);
+    }
+    bevel(c, ox, oy, T, T, [0,0,0,0], [0, 0, 0, 100]);
+  }
+  // v3: ashen — bleached debris on grey ash.
+  {
+    const { ox, oy } = at(3, 3);
+    vGradient(c, ox, oy, T, T, [90, 84, 80], [60, 56, 52]);
+    // a few light chunks
+    const chunks = [[5, 6, 8, 6], [18, 5, 7, 5], [4, 20, 7, 6], [20, 21, 8, 5]];
+    for (const [x, y, w, h] of chunks) {
+      vGradient(c, ox + x, oy + y, w, h, [180, 170, 162], [120, 112, 104]);
+      bevel(c, ox + x, oy + y, w, h, [255, 250, 240, 130], [40, 36, 32, 150]);
+    }
+    // ash specks
+    for (let n = 0; n < 25; n++) {
+      const sx = (n * 13) % T, sy = (n * 11 + 3) % T;
+      blendPx(c, ox + sx, oy + sy, 255, 250, 240, 80);
+    }
+    bevel(c, ox, oy, T, T, [0,0,0,0], [0, 0, 0, 80]);
+  }
+
   return encodePNG(c.w, c.h, c.px);
 }
 

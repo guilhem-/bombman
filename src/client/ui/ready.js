@@ -11,8 +11,8 @@
 // Subscribes to PHASE_CHANGE: COUNTDOWN renders a big 3/2/1 overlay,
 // MATCH dismisses everything and hands off via onMatchStart().
 
-import { OP, EVT, PHASE, IN_BIT } from '../../shared/opcodes.js';
-import { parseLobbyRoster, renderRoster } from './roster.js';
+import { OP, EVT, PHASE, IN_BIT, LOBBY_CMD } from '../../shared/opcodes.js';
+import { parseLobbyRoster, renderRoster, sendLobbyCmd } from './roster.js';
 
 const COLORS = [
   '#e74c3c', '#3498db', '#2ecc71', '#f1c40f',
@@ -49,7 +49,7 @@ export function showReady(sock, identity, onMatchStart) {
   summary.appendChild(dot);
   const nm = document.createElement('span');
   nm.className = 'ready-name';
-  nm.textContent = identity.name || `P${identity.pid}`;
+  nm.textContent = identity.name || `P${identity.pid + 1}`;
   summary.appendChild(nm);
   card.appendChild(summary);
 
@@ -76,6 +76,36 @@ export function showReady(sock, identity, onMatchStart) {
   btn.className = 'ready-btn';
   btn.textContent = 'READY';
   card.appendChild(btn);
+
+  // Lone-player escape hatch — only visible when the roster has just the
+  // local human. Clicking adds one Average bot via LOBBY_CMD so the player
+  // can actually start a round without going back to the lobby screen.
+  // The user's previous flow trapped them here: the lobby's "+ ADD BOT"
+  // button disappeared after JOIN was tapped, leaving no way to populate
+  // the room from this card.
+  const aloneActions = document.createElement('div');
+  aloneActions.className = 'ready-alone-actions';
+  aloneActions.style.display = 'none';
+  const addBotBtn = document.createElement('button');
+  addBotBtn.type = 'button';
+  addBotBtn.className = 'ready-add-bot';
+  addBotBtn.textContent = '+ ADD A BOT';
+  addBotBtn.addEventListener('click', () => {
+    sendLobbyCmd(sock, LOBBY_CMD.ADD_BOT, 1);  // Average difficulty
+  });
+  aloneActions.appendChild(addBotBtn);
+  const backBtn = document.createElement('button');
+  backBtn.type = 'button';
+  backBtn.className = 'ready-back';
+  backBtn.textContent = 'BACK';
+  backBtn.addEventListener('click', () => {
+    // Force a full reload so the server drops us from LOBBY (we re-enter
+    // the lobby card and can reconfigure name / mode / bots). The HELLO
+    // cache lives in localStorage so the rejoin auto-fills.
+    location.reload();
+  });
+  aloneActions.appendChild(backBtn);
+  card.appendChild(aloneActions);
 
   host.appendChild(wrap);
 
@@ -125,11 +155,13 @@ export function showReady(sock, identity, onMatchStart) {
       waitMsg.classList.add('ready-wait-warn');
       btn.disabled = true;
       btn.classList.add('ready-disabled');
+      aloneActions.style.display = 'flex';
       return;
     }
     btn.disabled = false;
     btn.classList.remove('ready-disabled');
     waitMsg.classList.remove('ready-wait-warn');
+    aloneActions.style.display = 'none';
     if (isReady) {
       const others = humansWaiting - (humans.find(r => r.pid === identity.pid && !r.ready) ? 1 : 0);
       waitMsg.textContent = humansWaiting === 0
@@ -140,7 +172,7 @@ export function showReady(sock, identity, onMatchStart) {
       waitMsg.textContent = `Waiting for ${humansWaiting} player${humansWaiting === 1 ? '' : 's'} to ready up`;
     }
   }
-  const unsubRoster = sock.on(OP.EVENT, (payload) => {
+  function applyRoster(payload) {
     if (!payload || payload.length < 2) return;
     if (payload[0] !== EVT.LOBBY_ROSTER) return;
     const roster = parseLobbyRoster(payload);
@@ -148,7 +180,12 @@ export function showReady(sock, identity, onMatchStart) {
     lastRoster = roster;
     renderRoster(rosterHost, roster, identity.pid, sock);
     refreshWait();
-  });
+  }
+  // Replay the cached roster (sock may have received it before this mount).
+  if (typeof sock.getLast === 'function') {
+    applyRoster(sock.getLast(OP.EVENT, EVT.LOBBY_ROSTER));
+  }
+  const unsubRoster = sock.on(OP.EVENT, applyRoster);
 
   // PHASE_CHANGE: render countdown numbers, then hand off on MATCH.
   let cdOverlay = null;
@@ -168,21 +205,40 @@ export function showReady(sock, identity, onMatchStart) {
     if (cdOverlay) { cdOverlay.remove(); cdOverlay = null; }
   }
 
+  let bootKickedOff = false;
   const unsubEvt = sock.on(OP.EVENT, (payload) => {
     if (!payload || payload.length < 2) return;
     if (payload[0] !== EVT.PHASE_CHANGE) return;
     const phase = payload[1];
     const secs  = payload.length > 2 ? payload[2] : 0;
     if (phase === PHASE.COUNTDOWN) {
-      // Hide the card chrome but keep the wrap dim backdrop.
+      // Hide the card AND drop the dim backdrop so the level + players are
+      // visible UNDER the countdown number. The .ready-countdown overlay is
+      // appended directly to host (separate from the wrap) so the number
+      // still floats above. Also kick off bootMatch() now so the atlas has a
+      // head start and the scene is painted by the time COUNTDOWN ends —
+      // before this change the scene didn't boot until PHASE.MATCH and the
+      // user saw blank tiles for the first second of play while sprites
+      // loaded asynchronously.
       card.style.display = 'none';
+      wrap.style.background = 'transparent';
       showCountdown(secs || 3);
+      if (!bootKickedOff) {
+        bootKickedOff = true;
+        try { onMatchStart(identity.pid); } catch (e) { console.error('onMatchStart', e); }
+      }
     } else if (phase === PHASE.MATCH) {
+      // Scene was already booted on COUNTDOWN (or is a no-op on rematch).
+      // All we need to do now is tear down the overlay so HUD / controls /
+      // canvas are unobstructed.
       cleanup();
-      try { onMatchStart(identity.pid); } catch (e) { console.error('onMatchStart', e); }
     } else if (phase === PHASE.LOBBY) {
       // Server reset after MATCH_END — re-show the card and clear our ready bit.
+      // Restore the dim backdrop too (we may have nuked it on a prior
+      // COUNTDOWN transition that then ended the match without our overlay
+      // tearing down — defensive).
       card.style.display = '';
+      wrap.style.background = '';
       clearCountdown();
       isReady = false;
       lastBits = 0;

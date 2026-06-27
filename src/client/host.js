@@ -199,7 +199,7 @@ async function main() {
 
   // Mount engagement overlays in host scope (every player's streaks show).
   mountStreaks(sock, scene, { scope: 'host' });
-  mountMVP(sock, scene, { nameLookup: (id) => `P${id}` });
+  mountMVP(sock, scene, { nameLookup: (id) => `P${(id | 0) + 1}` });
 
   // Phase tracking — host swaps between lobby chrome and match HUD on
   // PHASE_CHANGE events. STATE is no longer used to infer phase.
@@ -271,7 +271,7 @@ function renderRoster(rosterEl, n) {
     dot.style.background = COLORS[i & 7];
     const name = document.createElement('span');
     name.className = 'host-pcard-name';
-    name.textContent = `P${i}`;
+    name.textContent = `P${i + 1}`;
     card.append(dot, name);
     rosterEl.appendChild(card);
   }

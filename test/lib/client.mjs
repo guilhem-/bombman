@@ -21,6 +21,8 @@ export const EVT = Object.freeze({
   ROUND_END:    5,
   MODE_CHANGE:  6,
   PHASE_CHANGE: 7,
+  LOBBY_ROSTER: 8,
+  BRICK_BROKEN: 9,
 });
 
 export const PHASE = Object.freeze({
@@ -226,7 +228,14 @@ export class FakeClient {
         return { kind, ownerId: u8[2], tx: u8[3], ty: u8[4], power: u8[5] };
       case EVT.EXPLOSION:
         if (u8.length < 5) return null;
-        return { kind, tx: u8[2], ty: u8[3], power: u8[4] };
+        return {
+          kind, tx: u8[2], ty: u8[3], power: u8[4],
+          /* arm reaches added in the wire format — payload grew from 5→9 B. */
+          reachE: u8.length >= 9 ? u8[5] : u8[4],
+          reachW: u8.length >= 9 ? u8[6] : u8[4],
+          reachS: u8.length >= 9 ? u8[7] : u8[4],
+          reachN: u8.length >= 9 ? u8[8] : u8[4],
+        };
       case EVT.KILL:
         if (u8.length < 4) return null;
         return { kind, byId: u8[2], victimId: u8[3] };

@@ -121,7 +121,11 @@ async function main() {
   // Boot scene only on PHASE_CHANGE → MATCH. Flow is:
   //   showLobby (pre-HELLO) → onJoin(identity) → showReady (post-WELCOME)
   //     → onMatchStart(pid) → boot scene + HUDs + controls
+  // After MATCH_END → LOBBY the scene stays mounted (only one boot per
+  // session) and we re-mount showReady on top so the player can re-ready
+  // for the next match.
   let started = false;
+  let readyUi = null; // active showReady() handle so we can re-mount cleanly
   async function bootMatch(_pid) {
     if (started) return; // PHASE_CHANGE → MATCH may fire again on rematch
     started = true;
@@ -161,17 +165,30 @@ async function main() {
       }
       const name = lastIdentity && lastIdentity.pid === bestPid
         ? lastIdentity.name
-        : `P${bestPid}`;
+        : `P${bestPid + 1}`;  // 1-indexed: P0 reads as "no player"
       if (bestPid >= 0) recordSession(name);
       roundWinsByPid.clear();
     } else if (kind === EVT.PHASE_CHANGE && payload[1] === PHASE.LOBBY) {
       roundWinsByPid.clear();
+      // Match over — server cleared bots + ready flags and bounced us back
+      // to LOBBY. Trying to overlay a fresh showReady on top of the existing
+      // scene was fragile (the MVP card was still up and silently ate every
+      // click; the alone-ready buttons were dead). Cleanest reset is a full
+      // page reload: the cached HELLO in localStorage auto-rebinds us to
+      // the same slot on reconnect, and we land back in the full pre-lobby
+      // (name + colour + mode + bot config) ready to set up a fresh match.
+      if (started) {
+        try { location.reload(); } catch (_) { /* noop */ }
+      }
     }
   });
 
   showLobby(sock, (identity) => {
     lastIdentity = identity;
-    showReady(sock, identity, bootMatch);
+    readyUi = showReady(sock, identity, (pid) => {
+      readyUi = null;
+      bootMatch(pid);
+    });
   });
 }
 

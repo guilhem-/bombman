@@ -78,7 +78,9 @@ void sendBinaryRaw(AsyncWebSocketClient* client, const uint8_t* buf, size_t len)
 }
 
 // Broadcast the lobby roster (EVENT kind 8). No-op outside PHASE_LOBBY.
-void broadcastLobbyRoster() {
+// Renamed to avoid shadowing the public WsHub::broadcastLobbyRoster forwarder
+// added so the tick task can call this from outside the anonymous namespace.
+void bcastLobbyRoster() {
     if (!s_ws || !s_game) return;
     if (s_game->phase != PHASE_LOBBY) return;
     uint8_t buf[256];
@@ -88,7 +90,7 @@ void broadcastLobbyRoster() {
 
 // Append one bot at the next free pid. Returns the new pid or -1.
 int addOneBot(uint8_t diff) {
-    if (diff > 3) diff = 2;   /* 0..2 fixed, 3 = random per round */
+    if (diff > 4) diff = 2;   /* 0..3 fixed tiers (stupid/avg/expert/elite), 4 = random */
     for (int i = 0; i < s_game->nPlayers; i++) {
         if (s_game->players[i].gone) {
             Player* p = &s_game->players[i];
@@ -165,7 +167,7 @@ void handleHello(AsyncWebSocketClient* client, const uint8_t* data, size_t len) 
             s_game->players[bid].ready = 1;
         }
     }
-    broadcastLobbyRoster();
+    bcastLobbyRoster();
 }
 
 void handleInput(AsyncWebSocketClient* client, const uint8_t* data, size_t len) {
@@ -177,7 +179,7 @@ void handleInput(AsyncWebSocketClient* client, const uint8_t* data, size_t len) 
     game_set_input(s_game, (uint8_t)slot->pid, bits);
     if (s_game->phase == PHASE_LOBBY
         && was_ready != s_game->players[slot->pid].ready) {
-        broadcastLobbyRoster();
+        bcastLobbyRoster();
     }
 }
 
@@ -215,7 +217,7 @@ void handleLobbyCmd(AsyncWebSocketClient* /*client*/, const uint8_t* data, size_
             break;
         default: break;
     }
-    if (changed) broadcastLobbyRoster();
+    if (changed) bcastLobbyRoster();
 }
 
 void handlePing(AsyncWebSocketClient* client, const uint8_t* data, size_t len) {
@@ -261,20 +263,42 @@ void onWsEvent(AsyncWebSocket*       /*server*/,
         case WS_EVT_DISCONNECT: {
             Serial.printf("[ws] client #%u disconnected\n", client->id());
             Slot* slot = slotByWsId(client->id());
+            bool wasLobby = (s_game && s_game->phase == PHASE_LOBBY);
             if (slot && slot->pid >= 0 && s_game) {
                 // Drop the player's input so any pending move stops.
                 game_set_input(s_game, (uint8_t)slot->pid, 0);
                 // In LOBBY, evict the slot so the roster + ready-gate update.
-                if (s_game->phase == PHASE_LOBBY
+                if (wasLobby
                     && !s_game->players[slot->pid].is_bot
                     && !s_game->players[slot->pid].gone) {
                     game_remove_slot(s_game, (uint8_t)slot->pid);
                     slotFree(client->id());
-                    broadcastLobbyRoster();
+                    bcastLobbyRoster();
                     break;
                 }
             }
             slotFree(client->id());
+            // If we just lost the last human in a running match, terminate
+            // it: reset the engine to LOBBY so the next human gets a fresh
+            // room (otherwise bots play each other indefinitely).
+            if (!wasLobby && s_game) {
+                int humans = 0;
+                for (auto& sl : s_slots) {
+                    if (sl.wsId == 0 || sl.pid < 0) continue;
+                    const Player& p = s_game->players[sl.pid];
+                    if (!p.gone && !p.is_bot) { humans++; break; }
+                }
+                if (humans == 0) {
+                    uint32_t new_seed = s_game->seed ^ ((uint32_t)s_game->tick + 0x9e3779b9u);
+                    if (new_seed == 0) new_seed = 1;
+                    uint8_t mode = s_game->mode;
+                    game_init(s_game, mode, new_seed);
+                    uint8_t buf[8];
+                    size_t n = proto_event_phase_change(PHASE_LOBBY, 0, buf);
+                    if (n) broadcastBinary(buf, n);
+                    Serial.println("[match] no humans left — terminated, reset to LOBBY");
+                }
+            }
             break;
         }
 
@@ -355,6 +379,15 @@ void sendBinaryTo(uint32_t wsClientId, const uint8_t* buf, size_t len) {
 int pidForWsClient(uint32_t wsClientId) {
     Slot* s = slotByWsId(wsClientId);
     return s ? s->pid : -1;
+}
+
+void broadcastLobbyRoster() {
+    // Forwards to the anonymous-namespace helper used internally on HELLO /
+    // INPUT / LOBBY_CMD edges. Exposed so the tick task can call it on every
+    // transition into LOBBY (MATCH_END → LOBBY clears ready flags server-side
+    // but only pushes a PHASE_CHANGE; without a fresh roster the client's
+    // re-mounted ready overlay reads its stale cached snapshot).
+    bcastLobbyRoster();
 }
 
 } // namespace WsHub

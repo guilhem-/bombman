@@ -8,12 +8,13 @@
 // current GameState (for HP at round end). We deliberately don't ask the
 // server for a stats packet — the engagement layer should stay clientside.
 
-import { OP } from '../../shared/opcodes.js';
+import { OP, EVT } from '../../shared/opcodes.js';
 import { Audio } from '../audio.js';
 
-const EVT_KILL = 2;
-const EVT_PICKUP = 3;
-const EVT_ROUND_END = 4;
+// EVT.* are the canonical one-indexed wire kinds (see server-c/src/game.h).
+// This file previously carried its own zero-indexed copies (KILL=2, PICKUP=3,
+// ROUND_END=4) which silently shifted every dispatch by one — every pickup
+// fired the ROUND_END branch, popping the MVP overlay card. Always import.
 const SHOW_MS = 4000;
 
 const COLORS = [
@@ -24,7 +25,7 @@ const COLORS = [
 // nameLookup(pid) -> displayed string; defaults to "P{id}" if not provided.
 export function mountMVP(sock, scene, opts = {}) {
   const host = document.getElementById('overlay') || document.body;
-  const nameLookup = opts.nameLookup || ((id) => `P${id}`);
+  const nameLookup = opts.nameLookup || ((id) => `P${(id | 0) + 1}`);
 
   let kills = new Map();    // killerId -> count
   let assists = new Map();  // (unused unless server adds; reserved for future)
@@ -94,7 +95,10 @@ export function mountMVP(sock, scene, opts = {}) {
     }
     const header = document.createElement('div');
     header.className = 'mvp-row mvp-row-head';
-    header.innerHTML = `<span>PLAYER</span><span>K</span><span>P</span><span>HP</span>`;
+    // Full words in the info panel — single-letter column headers ("K", "P",
+    // "HP") read as cryptic without a legend. Stat values themselves are
+    // small integers that fit fine under longer labels.
+    header.innerHTML = `<span>PLAYER</span><span>KILLS</span><span>PICKUPS</span><span>LIVES</span>`;
     table.appendChild(header);
     for (const id of [...idsSeen].sort((a, b) =>
       (kills.get(b) || 0) - (kills.get(a) || 0))) {
@@ -144,20 +148,39 @@ export function mountMVP(sock, scene, opts = {}) {
     return el;
   }
 
+  // Defer the stats overlay until the celebration confetti (fired by
+  // scene.js on ROUND_END after a 650 ms burn hold, particle life up to
+  // ~2200 ms) has mostly played out — otherwise the card masks the
+  // confetti and the user never sees the celebration on match-decider
+  // rounds. The card schedules its dismissal off its own appearance, so a
+  // late mount doesn't bleed into the next round. Snapshot kills/pickups
+  // synchronously here so the deferred showCard reads the same numbers it
+  // would have if it ran immediately.
+  const CARD_DELAY_MS = 2500;
   const offEvt = sock.on(OP.EVENT, (payload) => {
     if (!payload || payload.length < 1) return;
     const kind = payload[0];
     const p = payload.subarray(1);
-    if (kind === EVT_KILL && p.length >= 2) {
+    if (kind === EVT.KILL && p.length >= 2) {
       const killer = p[0], victim = p[1];
       if (killer !== victim && killer !== 0xff) bump(kills, killer);
-    } else if (kind === EVT_PICKUP && p.length >= 1) {
+    } else if (kind === EVT.PICKUP_TAKEN && p.length >= 1) {
       bump(pickups, p[0]);
-    } else if (kind === EVT_ROUND_END && p.length >= 1) {
+    } else if (kind === EVT.ROUND_END && p.length >= 1) {
       const winnerId = p[0];
-      showCard(winnerId);
-      // Reset after the card schedules its lookups (showCard reads kills/pickups synchronously).
+      const killsSnap = new Map(kills);
+      const pickupsSnap = new Map(pickups);
       reset();
+      setTimeout(() => {
+        const savedKills = kills;
+        const savedPickups = pickups;
+        kills = killsSnap;
+        pickups = pickupsSnap;
+        try { showCard(winnerId); } finally {
+          kills = savedKills;
+          pickups = savedPickups;
+        }
+      }, CARD_DELAY_MS);
     }
   });
 

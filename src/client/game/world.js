@@ -9,6 +9,7 @@
 
 import { Container, Sprite, Graphics } from 'pixi.js';
 import { MAP_W, MAP_H, TILE, TILE_KIND } from '../../shared/state.js';
+import { AMBIANCES } from './ambiance.js';
 
 const LOGICAL_W = MAP_W * TILE;
 const LOGICAL_H = MAP_H * TILE;
@@ -33,16 +34,27 @@ export class World extends Container {
     this.addChild(this.tileLayer, this.entityLayer, this.fxLayer);
 
     // Tile sprites are a fixed grid — preallocate once, swap texture in-place.
+    // Each cell also picks a stable variant index (0..N-1) so the same cell
+    // always shows the same sub-style for its current kind. The pick is just
+    // `(tx * P1) ^ (ty * P2)` — coordinate-only, so it stays the same across
+    // STATE deltas (no shimmer between bricks) and the map looks varied.
     this.tileSprites = new Array(MAP_W * MAP_H);
+    this.tileVariants = new Uint8Array(MAP_W * MAP_H);
+    const variantCount = (atlas.tiles[TILE_KIND.EMPTY] || []).length || 1;
     for (let ty = 0; ty < MAP_H; ty++) {
       for (let tx = 0; tx < MAP_W; tx++) {
-        const s = new Sprite(atlas.tiles[TILE_KIND.EMPTY]);
+        const h = ((tx * 73856093) ^ (ty * 19349663)) >>> 0;
+        const v = h % variantCount;
+        const idx = ty * MAP_W + tx;
+        this.tileVariants[idx] = v;
+        const emptyVariants = atlas.tiles[TILE_KIND.EMPTY] || [];
+        const s = new Sprite(emptyVariants[v] || emptyVariants[0]);
         s.x = tx * TILE;
         s.y = ty * TILE;
         s.width = TILE;
         s.height = TILE;
         this.tileLayer.addChild(s);
-        this.tileSprites[ty * MAP_W + tx] = s;
+        this.tileSprites[idx] = s;
       }
     }
 
@@ -51,6 +63,21 @@ export class World extends Container {
     this.bombSprites = [];          // index-aligned with state.bombs
     this.pickupSprites = [];        // index-aligned with state.pickups
     this.explosions = [];           // { sprite, born, x, y }
+
+    // pid -> chosen color (0..7). Populated by scene.js from LOBBY_ROSTER —
+    // STATE doesn't carry color so we'd otherwise have to guess from pid,
+    // which means the in-game character wouldn't match the colour the user
+    // picked in the lobby.
+    this.pidColor = new Map();
+
+    // Active ambiance (one of AMBIANCES). Defaults to the neutral "stone"
+    // look until scene.js picks the per-round one from (seed + round). Held
+    // as a 4-entry tint array indexed by TILE_KIND so applyState's per-tile
+    // loop is a single array lookup, not a property access.
+    this._ambianceTints = [
+      AMBIANCES[0].ground, AMBIANCES[0].wall,
+      AMBIANCES[0].brick,  AMBIANCES[0].rubble,
+    ];
 
     // Viewport state (filled by fit()).
     this.viewportW = LOGICAL_W;
@@ -71,17 +98,39 @@ export class World extends Container {
     return k;
   }
 
+  // Swap to a new ambiance (call from scene.js on round change). Updates
+  // every tile sprite's tint immediately rather than waiting for the next
+  // tile-state change — bricks/rubble that haven't moved would otherwise
+  // keep the previous palette until they happen to flip kind.
+  setAmbiance(amb) {
+    this._ambianceTints = [amb.ground, amb.wall, amb.brick, amb.rubble];
+    const tiles = this.state.tiles;
+    const ts = this.tileSprites;
+    for (let i = 0, n = tiles.length; i < n; i++) {
+      ts[i].tint = this._ambianceTints[(tiles[i] & 0x0f) % 4] || 0xffffff;
+    }
+  }
+
   // Reconcile sprite layers against decoded GameState.
   applyState(gs) {
     // Tiles — cheap enough to refresh every tick (15*13 = 195 sprites).
+    // For each cell we pick atlas.tiles[kind][variant] — kind comes from the
+    // server, variant is pinned per-cell at construction so neighbouring
+    // bricks (or walls) look different without flickering as STATE deltas
+    // land.
     const tiles = gs.tiles;
     const ts = this.tileSprites;
     const ta = this.atlas.tiles;
+    const tv = this.tileVariants;
+    const tints = this._ambianceTints;
     for (let i = 0, n = tiles.length; i < n; i++) {
-      const kind = tiles[i];
-      // EMPTY=0 WALL=1 BRICK=2 RUBBLE=3 — atlas indices 0..3 match by design.
-      const tex = ta[kind & 0x0f] || ta[0];
-      if (ts[i].texture !== tex) ts[i].texture = tex;
+      const kind = tiles[i] & 0x0f;
+      const variants = ta[kind] || ta[0];
+      const tex = variants[tv[i]] || variants[0];
+      const sp  = ts[i];
+      if (sp.texture !== tex) sp.texture = tex;
+      const tint = tints[kind] || 0xffffff;
+      if (sp.tint !== tint) sp.tint = tint;
     }
 
     // Players: stable ids, pool by id, retire missing ones.
@@ -90,7 +139,9 @@ export class World extends Container {
       seen.add(p.id);
       let sp = this.playerSprites.get(p.id);
       if (!sp) {
-        const color = p.id & 7; // map id -> color slot 0..7
+        // Prefer the lobby-chosen color (cached from LOBBY_ROSTER); fall back
+        // to pid if we somehow joined mid-match without a roster cached.
+        const color = (this.pidColor.has(p.id) ? this.pidColor.get(p.id) : p.id) & 7;
         sp = new Sprite(this.atlas.players[color][1]); // start facing down
         sp.anchor.set(0.5);
         sp.width = TILE;
@@ -99,6 +150,12 @@ export class World extends Container {
         sp._dir = 1;
         this.entityLayer.addChild(sp);
         this.playerSprites.set(p.id, sp);
+      } else if (this.pidColor.has(p.id) && sp._color !== (this.pidColor.get(p.id) & 7)) {
+        // Color changed (e.g. fresh LOBBY_ROSTER landed after the sprite was
+        // created). Re-skin in place — same sprite, new texture set.
+        const color = this.pidColor.get(p.id) & 7;
+        sp._color = color;
+        sp.texture = this.atlas.players[color][sp._dir | 0];
       }
       // Server reports tile-centered float coords (e.g. 1.5, 11.5). With
       // anchor 0.5 the sprite's centre lands on the cell centre.
@@ -194,14 +251,35 @@ export class World extends Container {
     this.explosions.length = 0;
   }
 
-  // Spawn an explosion centered on (tx,ty) reaching up to `power` tiles in
-  // each cardinal direction. Mirrors the server's blast_tile rules: walls
-  // block the flame outright (no sprite past them), bricks burn once and stop
-  // the wave. Reads `this.state.tiles` — the tile mutation from this exact
-  // EVT_EXPLOSION lands in the same STATE batch, so by the time the client
-  // observes the EVENT the brick is already EMPTY; we look at the tile AS WAS
-  // by treating a freshly-emptied tile as still-broken (sprite + stop).
-  addExplosion(tx, ty, power, nowMs) {
+  // Bomb-icon-to-flame handoff: at the exact moment a bomb detonates the
+  // server removes it from STATE.bombs and emits EVT_EXPLOSION. To avoid a
+  // 1-frame visual gap where the bomb sprite winks out before the flame
+  // sprite winks in, we re-purpose the bomb's existing sprite as the
+  // explosion's centre tile. Same Pixi sprite, swapped texture, same
+  // lifecycle as the rest of the blast — visually it's a smooth handoff.
+  // Returns true if a bomb sprite was consumed at (tx,ty).
+  consumeBombSpriteAt(tx, ty, nowMs) {
+    const cx = (tx + 0.5) * TILE;
+    const cy = (ty + 0.5) * TILE;
+    for (let i = 0; i < this.bombSprites.length; i++) {
+      const s = this.bombSprites[i];
+      if (Math.abs(s.x - cx) < 0.5 && Math.abs(s.y - cy) < 0.5) {
+        this.bombSprites.splice(i, 1);
+        s.texture = this.atlas.explosion[0];
+        this.explosions.push({ sprite: s, born: nowMs, x: tx, y: ty });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Spawn an explosion centred on (tx,ty). `reaches` is [east, west, south,
+  // north] — the number of tiles past centre where flame is placed in each
+  // direction, computed authoritatively by the server. The client paints
+  // exactly those tiles: no local geometry, no tile-state reads. This avoids
+  // the chain-detonation race where the client's tile view lags one STATE
+  // behind the server (it could over- or under-shoot brick stoppers).
+  addExplosion(tx, ty, reaches, nowMs) {
     const place = (cx, cy) => {
       if (cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return;
       const s = new Sprite(this.atlas.explosion[0]);
@@ -213,24 +291,15 @@ export class World extends Container {
       this.fxLayer.addChild(s);
       this.explosions.push({ sprite: s, born: nowMs, x: cx, y: cy });
     };
-    // Server emits EVENT before the new STATE, so this.state.tiles still
-    // reflects the PRE-blast layout when this handler runs — read it.
-    const tiles = this.state && this.state.tiles;
-    const tileAt = (cx, cy) => {
-      if (!tiles) return TILE_KIND.EMPTY;
-      if (cx < 0 || cy < 0 || cx >= MAP_W || cy >= MAP_H) return TILE_KIND.WALL;
-      return tiles[cy * MAP_W + cx];
-    };
-    place(tx, ty);
+    // Centre tile: prefer to morph the bomb's existing sprite into the flame
+    // so there's no 1-frame gap. Fallback to a fresh sprite if no bomb is
+    // there (chain explosion from a bomb that was somewhere else, etc.).
+    if (!this.consumeBombSpriteAt(tx, ty, nowMs)) place(tx, ty);
     const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
-    for (const [dx, dy] of dirs) {
-      for (let r = 1; r <= power; r++) {
-        const cx = tx + dx * r, cy = ty + dy * r;
-        const k = tileAt(cx, cy);
-        if (k === TILE_KIND.WALL) break;        // hard wall: no flame
-        place(cx, cy);                           // paint flame on this tile
-        if (k === TILE_KIND.BRICK || k === TILE_KIND.RUBBLE) break; // burns then stops
-      }
+    for (let d = 0; d < 4; d++) {
+      const [dx, dy] = dirs[d];
+      const reach = reaches[d] | 0;
+      for (let r = 1; r <= reach; r++) place(tx + dx * r, ty + dy * r);
     }
   }
 

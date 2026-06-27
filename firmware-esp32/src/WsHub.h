@@ -38,6 +38,12 @@ void tick();
 // copied — caller may reuse it immediately.
 void broadcastBinary(const uint8_t* buf, size_t len);
 
+// Encode + broadcast the current lobby roster (EVENT kind LOBBY_ROSTER).
+// No-op outside PHASE_LOBBY. Called by the tick task on transitions into
+// LOBBY so re-mounted ready overlays see fresh ready flags rather than a
+// stale cached snapshot from before the last match.
+void broadcastLobbyRoster();
+
 // Unicast a raw binary frame to one client (by AsyncWebSocketClient::id()).
 // No-op if the client has gone away.
 void sendBinaryTo(uint32_t wsClientId, const uint8_t* buf, size_t len);

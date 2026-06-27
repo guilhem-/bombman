@@ -22,13 +22,14 @@ export const LOBBY_CMD = Object.freeze({
 // EVENT kinds — must match server-c/src/game.h.
 export const EVT = Object.freeze({
   BOMB_PLACED: 1,
-  EXPLOSION: 2,
+  EXPLOSION: 2,    // [u8 tx][u8 ty][u8 power][u8 reachE][u8 reachW][u8 reachS][u8 reachN]
   KILL: 3,
   PICKUP_TAKEN: 4,
   ROUND_END: 5,
   MODE_CHANGE: 6,
   PHASE_CHANGE: 7,
   LOBBY_ROSTER: 8,
+  BRICK_BROKEN: 9, // [u8 tx][u8 ty] — per-brick shatter animation
 });
 
 // Phase values transported in PHASE_CHANGE.payload[0].

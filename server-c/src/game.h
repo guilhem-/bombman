@@ -89,10 +89,17 @@ typedef struct {
     /* Bot fields — irrelevant to humans but shared so the engine doesn't care
      * who is at the keyboard. */
     uint8_t is_bot;
-    uint8_t bot_diff;       /* effective 0=stupid 1=avg 2=expert (resolved) */
-    uint8_t bot_diff_pref;  /* preference 0..2 OR 3=random (re-rolled per round) */
+    uint8_t bot_diff;       /* effective 0=stupid 1=avg 2=expert 3=elite (resolved) */
+    uint8_t bot_diff_pref;  /* preference 0..3 OR 4=random (re-rolled per round) */
     uint8_t bot_cooldown;   /* ticks remaining on cached input (reaction delay) */
     uint8_t bot_cached_in;  /* cached input bits while cooldown ticks down */
+    /* Anti-freeze watchdog: bots occasionally stand still indefinitely
+     * (mutually-blocked BFS, no escape after a bomb, all enemies cut off
+     * behind walls). We track how long the bot has been on the same tile
+     * and, at the 1.5 s mark, inject a fallback move so the bot never feels
+     * dead-frozen to the player. */
+    uint16_t bot_last_tile_idx;  /* (ty*MAP_W + tx) at last bot_tick observation */
+    uint8_t  bot_idle_ticks;     /* ticks elapsed without changing tile (caps at 255) */
     /* "Gone" slot: set when a bot is removed or a human disconnects in LOBBY.
      * Gone players are skipped by game_tick(), proto_state, the lobby roster,
      * and the ready-gate. The slot is NOT compacted so pids stay stable on
@@ -133,10 +140,14 @@ typedef struct {
 #define EVT_MODE_CHANGE   6
 #define EVT_PHASE_CHANGE  7
 #define EVT_LOBBY_ROSTER  8
+#define EVT_BRICK_BROKEN  9   /* per-brick destruction so the client can animate */
 
 typedef struct {
     uint8_t kind;
-    uint8_t a, b, c, d;   /* generic payload bytes */
+    /* Generic payload bytes. EVT_EXPLOSION uses all seven (tx, ty, power,
+     * reach-east, reach-west, reach-south, reach-north) so the client paints
+     * the exact tiles the server flamed rather than re-deriving them. */
+    uint8_t a, b, c, d, e, f, g;
 } Event;
 
 #define MAX_EVENTS 64
@@ -176,7 +187,34 @@ typedef struct {
     /* Per-match win-target override (0 == use MODE_CFG default). Set via
      * OP_LOBBY_CMD SET_WINS_TARGET (1..9). Read by game_target_wins(). */
     uint8_t  wins_target_override;
+
+    /* Round-progress tick: updated whenever a real event happens (kill,
+     * brick broken). Used as the stall reference for the shrink trigger
+     * below — if the round goes too long with no progress, we force a
+     * resolution by shrinking the arena instead of declaring a draw. */
+    uint16_t round_progress_tick;
+
+    /* Sudden-death "shrink arena" state.
+     *
+     * Once a round stalls long enough (SHRINK_GRACE_TICKS with no progress),
+     * the engine starts converting playable cells to TK_WALL at 3 cells/sec
+     * in a clockwise spiral starting from the top-left of the playable area.
+     * Any player still standing on a converted cell dies (sentinel 0xFF
+     * killer). Bombs on converted cells are forced to detonate this tick;
+     * pickups are burned. The sequence skips intrinsic walls (outer ring +
+     * pillar grid) so every step is a visible map change rather than a
+     * no-op repaint of an already-wall tile. Reset per round. */
+    uint16_t shrink_seq[MAP_W * MAP_H]; /* packed (y*MAP_W + x) cell indices */
+    uint16_t shrink_nseq;               /* live length of shrink_seq */
+    uint16_t shrink_idx;                /* how many cells already converted */
+    uint16_t shrink_anchor_tick;        /* tick at which shrinking started */
+    uint8_t  shrink_active;             /* 1 once SHRINK_GRACE_TICKS elapsed */
 } Game;
+
+/* Sudden-death pacing — exposed in the header so tests / firmware see the
+ * same constants the engine uses. */
+#define SHRINK_GRACE_TICKS    (TICK_HZ * 60) /* stall window before shrink */
+#define SHRINK_INTERVAL_TICKS (TICK_HZ / 3)  /* 10 ticks = 3 cells per second */
 
 void    game_init(Game *g, uint8_t mode, uint32_t seed);
 int     game_join(Game *g, const char *name, uint8_t color);

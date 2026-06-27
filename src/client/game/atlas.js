@@ -6,7 +6,9 @@
 // generator just lays tiles out on a fixed grid.
 //
 // Atlas layouts (see scripts/make-placeholders.mjs):
-//   tiles.png     128x128   4x4 grid of 32px tiles                  -> 16 textures
+//   tiles.png     128x128   4x4 grid of 32px tiles, rows=kinds cols=variants
+//                           row 0 EMPTY, row 1 WALL, row 2 BRICK, row 3 RUBBLE
+//                           4 variants per kind; world.js picks per cell.
 //   players.png   128x256   4 dirs (cols) x 8 colors (rows), 32px   -> 8 colors * 4 dirs
 //   bomb.png      128x32    4 frames of 32x32                       -> 4 textures
 //   explosion.png 160x32    5 frames of 32x32                       -> 5 textures
@@ -44,12 +46,20 @@ export async function loadAtlas() {
   const explosionTex = assets[SRC.explosion];
   const pickupTex    = assets[SRC.pickup];
 
-  // tiles[0..15] from a 4x4 grid of 32px tiles.
-  const tiles = new Array(16);
-  for (let i = 0; i < 16; i++) {
-    const tx = (i % 4) * 32;
-    const ty = ((i / 4) | 0) * 32;
-    tiles[i] = slice(tilesTex, tx, ty, 32, 32);
+  // tiles[kind][variant] — rows are tile kinds (matches TILE_KIND), cols are
+  // per-cell variants. world.js picks the variant via a stable hash of
+  // (tx, ty, seed). The grid is 4×4 (4 kinds × 4 variants) but the structure
+  // here is decoupled from the on-disk layout: bump TILE_VARIANTS and the
+  // generator together and this slicer keeps working.
+  const TILE_KINDS = 4;
+  const TILE_VARIANTS = 4;
+  const tiles = new Array(TILE_KINDS);
+  for (let k = 0; k < TILE_KINDS; k++) {
+    const row = new Array(TILE_VARIANTS);
+    for (let v = 0; v < TILE_VARIANTS; v++) {
+      row[v] = slice(tilesTex, v * 32, k * 32, 32, 32);
+    }
+    tiles[k] = row;
   }
 
   // players[color 0..7][dir 0..3]: rows are colors, cols are dirs.

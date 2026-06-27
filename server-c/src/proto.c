@@ -119,10 +119,20 @@ size_t proto_event_bomb_placed(uint8_t owner, uint8_t tx, uint8_t ty, uint8_t po
     out[2] = owner; out[3] = tx; out[4] = ty; out[5] = power;
     return 6;
 }
-size_t proto_event_explosion(uint8_t tx, uint8_t ty, uint8_t power, uint8_t *out) {
+size_t proto_event_explosion(uint8_t tx, uint8_t ty, uint8_t power,
+                              uint8_t reach_east, uint8_t reach_west,
+                              uint8_t reach_south, uint8_t reach_north,
+                              uint8_t *out) {
     out[0] = OP_EVENT; out[1] = EVT_EXPLOSION;
     out[2] = tx; out[3] = ty; out[4] = power;
-    return 5;
+    out[5] = reach_east; out[6] = reach_west;
+    out[7] = reach_south; out[8] = reach_north;
+    return 9;
+}
+size_t proto_event_brick_broken(uint8_t tx, uint8_t ty, uint8_t *out) {
+    out[0] = OP_EVENT; out[1] = EVT_BRICK_BROKEN;
+    out[2] = tx; out[3] = ty;
+    return 4;
 }
 size_t proto_event_kill(uint8_t by_id, uint8_t victim_id, uint8_t *out) {
     out[0] = OP_EVENT; out[1] = EVT_KILL;
@@ -175,7 +185,10 @@ size_t proto_event_lobby_roster(const Game *g, uint8_t *out, size_t cap) {
         /* Bits 2..3 carry the bot's difficulty PREFERENCE, not the resolved
          * level — so the lobby UI keeps showing "random" for slots the user
          * picked random for, even after the server has rolled the dice. */
-        flags |= (uint8_t)((p->bot_diff_pref & 0x03) << 2);
+        /* Bits 2..4 carry the bot's difficulty PREFERENCE (0..3 fixed tiers
+         * or 4 = random). Two bits weren't enough once Elite landed — bumped
+         * to three so the client can read 0..7. Bits 5..7 still free. */
+        flags |= (uint8_t)((p->bot_diff_pref & 0x07) << 2);
         put_u8(out, &o, flags);
         n++;
     }
@@ -189,7 +202,11 @@ size_t proto_encode_event(const Event *e, uint8_t *out) {
         case EVT_BOMB_PLACED:
             return proto_event_bomb_placed(e->a, e->b, e->c, e->d, out);
         case EVT_EXPLOSION:
-            return proto_event_explosion(e->a, e->b, e->c, out);
+            /* a=tx b=ty c=power d=reach-E e=reach-W f=reach-S g=reach-N */
+            return proto_event_explosion(e->a, e->b, e->c,
+                                          e->d, e->e, e->f, e->g, out);
+        case EVT_BRICK_BROKEN:
+            return proto_event_brick_broken(e->a, e->b, out);
         case EVT_KILL:
             return proto_event_kill(e->a, e->b, out);
         case EVT_PICKUP_TAKEN:

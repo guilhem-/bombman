@@ -75,11 +75,65 @@ static void push_event(Game *g, uint8_t kind, uint8_t a, uint8_t b, uint8_t c, u
     Event *e = &g->events[g->nEvents++];
     e->kind = kind;
     e->a = a; e->b = b; e->c = c; e->d = d;
+    e->e = 0; e->f = 0; e->g = 0;
+}
+
+/* Variant for events that need more than 4 payload bytes (EXPLOSION). */
+static void push_event7(Game *g, uint8_t kind,
+                        uint8_t a, uint8_t b, uint8_t c, uint8_t d,
+                        uint8_t e_, uint8_t f_, uint8_t g_) {
+    if (g->nEvents >= MAX_EVENTS) return;
+    Event *e = &g->events[g->nEvents++];
+    e->kind = kind;
+    e->a = a; e->b = b; e->c = c; e->d = d;
+    e->e = e_; e->f = f_; e->g = g_;
 }
 
 /* Spawn corners for up to 8 players. */
 static const uint8_t SPAWN_TX[MAX_PLAYERS] = { 1, 13, 1, 13, 7, 1, 13, 7 };
 static const uint8_t SPAWN_TY[MAX_PLAYERS] = { 1, 11, 11, 1, 1, 7, 7, 11 };
+
+/* Cell is intrinsically a wall (outer ring or even/even pillar) — these are
+ * laid down in game_init and never become passable. Used to filter the
+ * shrink spiral so each shrink tick advances onto a fresh playable cell
+ * instead of overwriting an already-wall tile (no-op visually, and would
+ * make the first ~17 s of shrinking invisible to the player). */
+static inline int is_intrinsic_wall(int x, int y) {
+    if (x <= 0 || y <= 0 || x >= MAP_W - 1 || y >= MAP_H - 1) return 1;
+    return ((x & 1) == 0) && ((y & 1) == 0);
+}
+
+/* Build the shrink walk: a clockwise spiral over the playable area starting
+ * at the top-left, skipping intrinsic walls. Deterministic from MAP_W/MAP_H
+ * so we can precompute once and reuse across rounds (only shrink_idx +
+ * shrink_anchor_tick reset per round). */
+static void build_shrink_sequence(Game *g) {
+    g->shrink_nseq = 0;
+    int x0 = 1, y0 = 1, x1 = MAP_W - 2, y1 = MAP_H - 2;
+    while (x0 <= x1 && y0 <= y1) {
+        for (int x = x0; x <= x1; x++) {
+            if (!is_intrinsic_wall(x, y0))
+                g->shrink_seq[g->shrink_nseq++] = (uint16_t)(y0 * MAP_W + x);
+        }
+        for (int y = y0 + 1; y <= y1; y++) {
+            if (!is_intrinsic_wall(x1, y))
+                g->shrink_seq[g->shrink_nseq++] = (uint16_t)(y * MAP_W + x1);
+        }
+        if (y1 > y0) {
+            for (int x = x1 - 1; x >= x0; x--) {
+                if (!is_intrinsic_wall(x, y1))
+                    g->shrink_seq[g->shrink_nseq++] = (uint16_t)(y1 * MAP_W + x);
+            }
+        }
+        if (x1 > x0) {
+            for (int y = y1 - 1; y > y0; y--) {
+                if (!is_intrinsic_wall(x0, y))
+                    g->shrink_seq[g->shrink_nseq++] = (uint16_t)(y * MAP_W + x0);
+            }
+        }
+        x0++; y0++; x1--; y1--;
+    }
+}
 
 void game_init(Game *g, uint8_t mode, uint32_t seed) {
     memset(g, 0, sizeof(*g));
@@ -131,6 +185,12 @@ void game_init(Game *g, uint8_t mode, uint32_t seed) {
      * thing even when tick==0. */
     g->dirty_lo = 0;
     g->dirty_hi = MAP_W * MAP_H;
+
+    /* Shrink-arena spiral: precomputed once per round (deterministic from
+     * MAP_W/MAP_H — bricks aren't in the sequence, only intrinsic walls
+     * are filtered out). Per-round runtime state (shrink_idx, shrink_active,
+     * shrink_anchor_tick) is already zeroed by the memset above. */
+    build_shrink_sequence(g);
 }
 
 int game_join(Game *g, const char *name, uint8_t color) {
@@ -423,6 +483,10 @@ static int blast_tile(Game *g, int tx, int ty) {
     if (t == TK_WALL) return 1;
     if (t == TK_BRICK) {
         set_tile(g, tx, ty, TK_EMPTY);
+        /* Tell the client a brick crumbled at (tx,ty) so it can render a
+         * shatter animation. Without this the brick texture just swaps to
+         * empty when the tile delta arrives in STATE — no visible feedback. */
+        push_event(g, EVT_BRICK_BROKEN, (uint8_t)tx, (uint8_t)ty, 0, 0);
         /* 30% chance to drop a pickup. The kind comes from the mode's
          * pickup mask via modes_pick_kind() so LEGACY stays original-bomberman
          * and FUN gets the wild bag — no per-mode literal table here. */
@@ -452,13 +516,18 @@ static int blast_tile(Game *g, int tx, int ty) {
         p->hp = 0;
         p->flags &= (uint8_t)~PF_ALIVE;
         push_event(g, EVT_KILL, 0xFF, p->id, 0, 0);
+        g->round_progress_tick = g->tick;  /* watchdog: real progress happened */
     }
     /* Chain other bombs (set their fuse to 1). */
     int bi = bomb_at_tile(g, tx, ty);
     if (bi >= 0 && g->bombs[bi].fuse > 1) g->bombs[bi].fuse = 1;
-    /* Pickups get destroyed by flame. */
+    /* Pickups get destroyed by flame. We emit EVT_PICKUP_TAKEN with the
+     * sentinel pid 0xFF so the client can render a "burned" animation
+     * instead of the flying-icon-to-HUD effect that signals a real pickup. */
     int pi = pickup_at_tile(g, tx, ty);
     if (pi >= 0) {
+        push_event(g, EVT_PICKUP_TAKEN, 0xFF,
+                   (uint8_t)tx, (uint8_t)ty, g->pickups[pi].kind);
         g->pickups[pi] = g->pickups[--g->nPickups];
     }
     return 0;
@@ -473,18 +542,29 @@ static void detonate_at(Game *g, int idx) {
     if (b.owner < g->nPlayers && g->players[b.owner].bombs_active > 0) {
         g->players[b.owner].bombs_active--;
     }
-    push_event(g, EVT_EXPLOSION, (uint8_t)tx, (uint8_t)ty, b.power, 0);
     /* Center tile damage. */
     blast_tile(g, tx, ty);
+    /* Walk each arm, capture the reach (number of tiles past centre where
+     * flame is placed) so the client can paint EXACTLY those tiles instead
+     * of re-deriving from its own (possibly stale) tile view. Walls block
+     * outright (no flame); bricks/rubble burn once (flame placed, then stop). */
     static const int DX[4] = { 1, -1, 0, 0 };
     static const int DY[4] = { 0, 0, 1, -1 };
+    uint8_t reach[4] = { 0, 0, 0, 0 };  /* east, west, south, north */
     for (int d = 0; d < 4; d++) {
         for (int r = 1; r <= b.power; r++) {
             int nx = tx + DX[d] * r;
             int ny = ty + DY[d] * r;
-            if (blast_tile(g, nx, ny)) break;
+            uint8_t t = tile_get(g, nx, ny);
+            if (t == TK_WALL) break;            /* no flame past a wall */
+            reach[d] = (uint8_t)r;              /* flame placed on this tile */
+            blast_tile(g, nx, ny);              /* damage tile (brick→empty, players, chains) */
+            if (t == TK_BRICK || t == TK_RUBBLE) break;
         }
     }
+    push_event7(g, EVT_EXPLOSION,
+                (uint8_t)tx, (uint8_t)ty, b.power,
+                reach[0], reach[1], reach[2], reach[3]);
 }
 
 /* ---- bomb sliding (kick / punch) ------------------------------------ */
@@ -611,6 +691,78 @@ static void start_new_round(Game *g) {
         p->y16 = (int16_t)(SPAWN_TY[i] * TILE + TILE/2);
     }
     g->phase = PHASE_PLAYING;
+    g->round_progress_tick = g->tick;
+    /* Reset shrink state for the new round. The sequence itself is
+     * re-built by game_init() above; only the per-round cursor + anchor
+     * need clearing. */
+    g->shrink_idx = 0;
+    g->shrink_active = 0;
+    g->shrink_anchor_tick = 0;
+}
+
+/* Convert one cell to TK_WALL as part of the shrink, killing anything
+ * occupying it. Symmetric with blast_tile() in spirit (kill players, burn
+ * pickups, force-detonate bombs) but the cell becomes permanent wall
+ * rather than the brick → empty transition a blast performs. */
+static void apply_shrink_at(Game *g, int tx, int ty) {
+    if (tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H) return;
+    /* Tile flip. set_tile is a no-op if already TK_WALL, so this is safe
+     * even if the spiral somehow revisits a wall — but build_shrink_sequence
+     * filters those out so it shouldn't. */
+    set_tile(g, tx, ty, TK_WALL);
+    /* Force any bomb here to detonate this tick — otherwise it'd be sealed
+     * inside the new wall, never expire, and leak the owner's bomb slot. */
+    for (int i = 0; i < g->nBombs; i++) {
+        if (g->bombs[i].x16 / TILE == tx && g->bombs[i].y16 / TILE == ty) {
+            g->bombs[i].fuse = 1;
+        }
+    }
+    /* Any alive player on this cell dies. 0xFF sentinel = environmental.
+     * Bumps round_progress_tick so the watchdog stays "fresh" (and so the
+     * shrink itself doesn't immediately retrigger via its own kills). */
+    for (int i = 0; i < g->nPlayers; i++) {
+        Player *p = &g->players[i];
+        if (!(p->flags & PF_ALIVE)) continue;
+        int px = p->x16 / TILE, py = p->y16 / TILE;
+        if (px != tx || py != ty) continue;
+        if (p->flags & PF_SHIELD) { p->flags &= (uint8_t)~PF_SHIELD; continue; }
+        p->hp = 0;
+        p->flags &= (uint8_t)~PF_ALIVE;
+        push_event(g, EVT_KILL, 0xFF, p->id, 0, 0);
+        g->round_progress_tick = g->tick;
+    }
+    /* Burn any pickup sitting on the new wall. Same sentinel scheme as
+     * blast_tile so the client renders the "destroyed by environment"
+     * visual rather than the fly-to-HUD pickup-collected one. */
+    int pi = pickup_at_tile(g, tx, ty);
+    if (pi >= 0) {
+        push_event(g, EVT_PICKUP_TAKEN, 0xFF, (uint8_t)tx, (uint8_t)ty,
+                   g->pickups[pi].kind);
+        g->pickups[pi] = g->pickups[--g->nPickups];
+    }
+}
+
+/* Drive the shrink each PLAYING tick. Triggers after SHRINK_GRACE_TICKS of
+ * stalled round progress (replacing the old "declare draw" path). Once
+ * active, converts one cell every SHRINK_INTERVAL_TICKS ticks. Continues
+ * until alive ≤ 1 (handled by the win check below) or the sequence runs
+ * out. */
+static void drive_shrink(Game *g) {
+    if (g->phase != PHASE_PLAYING) return;
+    if (!g->shrink_active) {
+        uint16_t stall = (uint16_t)(g->tick - g->round_progress_tick);
+        if (stall < SHRINK_GRACE_TICKS) return;
+        g->shrink_active = 1;
+        g->shrink_anchor_tick = g->tick;
+    }
+    uint16_t elapsed = (uint16_t)(g->tick - g->shrink_anchor_tick);
+    uint16_t target  = (uint16_t)(elapsed / SHRINK_INTERVAL_TICKS);
+    while (g->shrink_idx < target && g->shrink_idx < g->shrink_nseq) {
+        uint16_t cidx = g->shrink_seq[g->shrink_idx++];
+        int tx = (int)(cidx % MAP_W);
+        int ty = (int)(cidx / MAP_W);
+        apply_shrink_at(g, tx, ty);
+    }
 }
 
 /* Wipe match-level state and start a brand-new match. Players keep their
@@ -705,11 +857,24 @@ void game_tick(Game *g) {
         } else if (g->phase == PHASE_MATCH_END) {
             if (g->match_end_timer > 0 && --g->match_end_timer == 0) {
                 /* Back to lobby — players have to re-ready for the next
-                 * match. Clear wins ladder and human ready flags; bots stay
-                 * pre-ready so a single human can start solo again. */
+                 * match. Clear wins ladder and human ready flags.
+                 *
+                 * Also evict every bot. Without this, the post-match lobby
+                 * keeps showing the previous match's bots and the user can
+                 * click READY again as a soft "rematch" — but a player who
+                 * thinks they're alone (because their teammates left, or
+                 * because they only ever played solo-vs-AI) shouldn't be
+                 * able to start a no-opponent round. Forcing a fresh bot
+                 * setup makes the ready-gate's "you're alone" guard the
+                 * single source of truth: lastRoster.length <= 1 → button
+                 * disabled. Re-adding bots is a single LOBBY_CMD click. */
                 memset(g->wins, 0, sizeof(g->wins));
                 for (int i = 0; i < g->nPlayers; i++) {
-                    if (!g->players[i].is_bot) g->players[i].ready = 0;
+                    if (!g->players[i].is_bot) {
+                        g->players[i].ready = 0;
+                    } else if (!g->players[i].gone) {
+                        game_remove_slot(g, (uint8_t)i);
+                    }
                 }
                 g->phase = PHASE_LOBBY;
                 push_event(g, EVT_PHASE_CHANGE, PHASE_LOBBY, 0, 0, 0);
@@ -786,6 +951,15 @@ void game_tick(Game *g) {
         }
     }
 
+    /* Sudden-death shrink. Activates after SHRINK_GRACE_TICKS of stalled
+     * round progress (replaces the old "declare draw" path). Once running,
+     * eats one cell every SHRINK_INTERVAL_TICKS — this *will* eventually
+     * kill everyone if nobody bombs anyone, but typically forces the
+     * remaining players together fast enough that a real kill resolves
+     * the round before that point. Must run BEFORE the win check so any
+     * shrink-induced death this tick is counted in `alive`. */
+    drive_shrink(g);
+
     /* Win check. */
     int alive = 0, last = -1, active = 0;
     for (int i = 0; i < g->nPlayers; i++) {
@@ -794,22 +968,30 @@ void game_tick(Game *g) {
         if (g->players[i].flags & PF_ALIVE) { alive++; last = i; }
     }
     if (active >= 2 && alive <= 1) {
-        uint8_t winner = (last >= 0) ? (uint8_t)last : 0xFF;
-        if (last >= 0) g->wins[last]++;
+        uint8_t winner = (alive == 1 && last >= 0) ? (uint8_t)last : 0xFF;
+        if (winner != 0xFF) g->wins[winner]++;
         push_event(g, EVT_ROUND_END, winner, 0, 0, 0);
 
         uint8_t target = game_target_wins(g);
-        if (last >= 0 && g->wins[last] >= target) {
-            /* Match end: hold the screen for 5 s. After that the match-end
-             * timer falls through to PHASE_LOBBY and players must re-ready. */
+        if (winner != 0xFF && g->wins[winner] >= target) {
+            /* Match end: hold the screen for 8 s. Client schedules its MVP
+             * card 2.5 s after ROUND_END (to let the confetti play first)
+             * and the card itself runs for 4 s, so we need at least 6.5 s
+             * of MATCH_END phase to give it room — 8 s leaves margin and
+             * matches the longer post-match hold the user expects after a
+             * full best-of-N. After that the timer falls through to
+             * PHASE_LOBBY and the client triggers a fresh-lobby reload. */
             push_event(g, EVT_MODE_CHANGE, g->mode, 0, 0, 0);
-            push_event(g, EVT_PHASE_CHANGE, PHASE_MATCH_END, 5, 0, 0);
+            push_event(g, EVT_PHASE_CHANGE, PHASE_MATCH_END, 8, 0, 0);
             g->phase = PHASE_MATCH_END;
-            g->match_end_timer = (uint8_t)(TICK_HZ * 5);
+            g->match_end_timer = (uint8_t)(TICK_HZ * 8);
         } else {
-            push_event(g, EVT_PHASE_CHANGE, PHASE_ROUND_END, 3, 0, 0);
+            /* Inter-round breather: 10 s of ROUND_END (was 3 s). Gives
+             * players time to read the MVP card and reset between bouts
+             * before the next round + shrink cycle kicks in. */
+            push_event(g, EVT_PHASE_CHANGE, PHASE_ROUND_END, 10, 0, 0);
             g->phase = PHASE_ROUND_END;
-            g->round_end_timer = (uint8_t)(TICK_HZ * 3);
+            g->round_end_timer = (uint8_t)(TICK_HZ * 10);
         }
     }
 

@@ -82,13 +82,20 @@ precision without floats on the wire). `flags` packs alive/ghost/shielded/etc.
 ```
 Kinds (numeric values, matches `server-c/src/game.h`):
 - `BOMB_PLACED`  = 1 — `[u8 ownerId][u8 tx][u8 ty][u8 power]`
-- `EXPLOSION`    = 2 — `[u8 tx][u8 ty][u8 power]`
+- `EXPLOSION`    = 2 — `[u8 tx][u8 ty][u8 power][u8 reachE][u8 reachW][u8 reachS][u8 reachN]`
+  — `reach*` is the number of tiles past `(tx,ty)` where flame is placed in
+  that direction (0 = no flame, 1 = one tile, … up to `power`). Walls block
+  outright (no flame past them); bricks/rubble take the last flame tile and
+  stop the arm. The client paints exactly these tiles — no local geometry.
 - `KILL`         = 3 — `[u8 byId][u8 victimId]`
 - `PICKUP_TAKEN` = 4 — `[u8 playerId][u8 tx][u8 ty][u8 kind]`
 - `ROUND_END`    = 5 — `[u8 winnerId]`
 - `MODE_CHANGE`  = 6 — `[u8 mode]`
 - `PHASE_CHANGE` = 7 — `[u8 phase][u8 countdownSeconds]`
 - `LOBBY_ROSTER` = 8 — `[u8 nPlayers][per player: u8 pid][u8 nameLen][nameLen UTF-8 name][u8 color][u8 flags]`
+- `BRICK_BROKEN` = 9 — `[u8 tx][u8 ty]` — one per brick that just shattered
+  in a blast (chains emit several in the same tick). Advisory: drives the
+  brick-shatter particle effect; the actual tile change is in STATE.
 
 `LOBBY_ROSTER` is emitted on every lobby-phase transition (join, leave, ready
 toggle, bot add/remove, wins-target change) and is the source of truth for

@@ -80,12 +80,16 @@ html, body {
   position: fixed;
   inset: 0;
   background: rgba(8, 8, 12, 0.92);
-  display: flex;
-  align-items: center;
-  justify-content: center;
   z-index: 50;
+  /* The overlay itself is the only scroll container. The card inside
+   * expands naturally; if it exceeds the viewport the overlay scrolls. */
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  /* Hide the scrollbar visually — Firefox + WebKit/Blink. */
+  scrollbar-width: none;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
+.lobby::-webkit-scrollbar { display: none; }
 .lobby-card {
   background: #1a1a22;
   border: 2px solid #333;
@@ -96,6 +100,9 @@ html, body {
   flex-direction: column;
   gap: 12px;
   box-shadow: 0 10px 40px rgba(0,0,0,.6);
+  /* Centre horizontally + small top/bottom breathing room. No max-height
+   * and no overflow — the overlay handles scrolling. */
+  margin: max(env(safe-area-inset-top, 0px), 16px) auto;
 }
 .lobby-title {
   margin: 0 0 8px;
@@ -255,6 +262,40 @@ html, body {
   cursor: pointer;
   padding: 0;
 }
+
+/* ===== Audio toggles ===== */
+.hud-audio-bar {
+  position: absolute;
+  top: calc(8px + env(safe-area-inset-top, 0px));
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  display: flex;
+  gap: 6px;
+  z-index: 30;
+  pointer-events: auto;
+}
+.hud-audio-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid #333;
+  background: rgba(20,20,28,.85);
+  color: #fff;
+  font-size: 1rem;
+  cursor: pointer;
+  padding: 0;
+  line-height: 1;
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+.hud-audio-btn.hud-audio-off {
+  opacity: 0.45;
+  background: rgba(40,30,30,.8);
+}
+.hud-audio-btn.hud-audio-on {
+  background: rgba(28,48,32,.9);
+  border-color: #2e7;
+  box-shadow: 0 0 8px rgba(46,231,114,.35);
+}
+.hud-audio-btn:hover { transform: scale(1.08); }
 
 /* ===== Controls (joystick + buttons) ===== */
 .ctl-joy {
@@ -696,6 +737,11 @@ html, body {
   align-items: center;
   justify-content: center;
   z-index: 90;
+  /* Click-through. The card is informational — there are no buttons on it,
+   * and a later-mounted overlay (e.g. the post-match lobby) sits at a lower
+   * z-index, so without this the MVP backdrop would silently swallow every
+   * tap on the lobby underneath it. */
+  pointer-events: none;
   opacity: 0;
   transition: opacity .35s;
 }
@@ -769,16 +815,20 @@ html, body {
 }
 .mvp-row {
   display: grid;
-  grid-template-columns: 1fr 36px 36px 36px;
+  /* Wider numeric columns so full-word headers (KILLS / PICKUPS / LIVES) fit
+   * without truncation. Values are still small integers — extra room costs
+   * nothing visual but keeps the header readable. */
+  grid-template-columns: 1fr 64px 72px 56px;
   gap: 8px;
   padding: 4px 0;
 }
 .mvp-row-head {
-  font-size: 0.7rem;
+  font-size: 0.65rem;
   color: #888;
-  letter-spacing: 0.15em;
+  letter-spacing: 0.1em;
   border-bottom: 1px solid #333;
   padding-bottom: 4px;
+  text-align: center;
 }
 .mvp-dot {
   display: inline-block;
@@ -970,6 +1020,84 @@ html, body {
   cursor: not-allowed;
   box-shadow: none;
   transform: none;
+}
+.ready-alone-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 4px;
+}
+.ready-alone-actions > button {
+  flex: 1;
+  padding: 12px;
+  border-radius: 10px;
+  border: none;
+  font-family: ui-monospace, monospace;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  cursor: pointer;
+  transition: background 120ms ease, transform 120ms ease;
+}
+.ready-add-bot {
+  background: #2ecc71;
+  color: #06190f;
+}
+.ready-add-bot:active { transform: scale(0.98); }
+.ready-back {
+  background: #444;
+  color: #ddd;
+}
+.ready-back:active { transform: scale(0.98); }
+
+/* Round-end result card — fades + slides in over the centred scene. */
+.round-result {
+  position: fixed;
+  top: 30%;
+  left: 50%;
+  transform: translate(-50%, -50%) scale(0.94);
+  background: rgba(8, 8, 12, 0.92);
+  border: 2px solid #ff6b3d;
+  border-radius: 14px;
+  padding: 22px 36px;
+  min-width: 220px;
+  text-align: center;
+  color: #eee;
+  font-family: ui-monospace, monospace;
+  letter-spacing: 0.12em;
+  opacity: 0;
+  transition: opacity 200ms ease, transform 200ms ease;
+  z-index: 1500;
+  pointer-events: none;
+  box-shadow: 0 0 40px rgba(255, 107, 61, 0.35);
+}
+.round-result.round-result-in {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+}
+.round-result.round-result-out {
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.94);
+}
+.round-result-title {
+  font-size: 0.85rem;
+  color: #ff9c66;
+  letter-spacing: 0.25em;
+  margin-bottom: 10px;
+}
+.round-result-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+.round-result-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.round-result-name {
+  font-size: 1.4rem;
+  font-weight: 700;
 }
 .ready-btn {
   background: #ff6b3d;
@@ -1204,6 +1332,12 @@ html, body {
 }
 .bot-add { background: #1e3a2e; border-color: #2e5a44; color: #b6f0c6; }
 .bot-clear { background: #3a1e1e; border-color: #5a2a2a; color: #f0b6b6; }
+@keyframes bot-add-pulse {
+  0%   { background: #2ecc71; color: #06190f; transform: scale(1.02); }
+  100% { background: #1e3a2e; color: #b6f0c6; transform: scale(1); }
+}
+.bot-add.bot-add-flash { animation: bot-add-pulse 280ms ease-out; }
+.bot-add[disabled], .bot-clear[disabled] { opacity: 0.4; cursor: not-allowed; }
 .bot-level {
   background: #0e0e14; color: #ddd; border: 1px solid #444;
   border-radius: 6px; padding: 6px;

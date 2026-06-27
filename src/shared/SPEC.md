@@ -137,8 +137,9 @@ back to `MODE_CFG[mode].target_wins`.
 | 0 | Stupid | random walk; ~3 %/tick chance to drop a bomb **with no escape check** — will sometimes suicide |
 | 1 | Average | BFS goal pursuit; bombs only when adjacent to a brick AND a safe retreat exists |
 | 2 | Expert | same as Average plus line-of-sight enemy bombing |
+| 3 | Elite | same as Expert plus trap-bombing: drops a bomb whenever an enemy is BFS-reachable within `power+1` tiles, regardless of line of sight — the bomb breaks the intervening brick AND threatens the enemy's retreat |
 
-The escape check (Average / Expert) calls
+The escape check (Average / Expert / Elite) calls
 `build_danger_map_with_hypothetical` and `can_escape_after_bomb` in
 `server-c/src/bot.c` — a BFS over the danger map that includes the
 bomb the bot is about to place. If no safe tile is reachable inside
@@ -146,28 +147,36 @@ the fuse window, the bomb is not dropped. Stupid skips that check
 entirely; that's the point — it feels like a real but reckless
 opponent, not a punching bag.
 
+### Anti-freeze watchdog
+
+Each bot tracks how many ticks it has been on the same tile
+(`Player.bot_idle_ticks`). At `TICK_HZ * 3 / 2` = 45 ticks (1.5 s) the
+reaction-latency cache is bypassed and, if the freshly-computed input
+contains no movement bit, a random walkable neighbour direction is
+forced. Keeps mutually-blocked / corner-stuck bots from looking dead.
+
 ### Random as a preference, not a tier
 
 `bot_diff_pref` (preference) and `bot_diff` (effective level) are
 separate fields on `Player` (`server-c/src/game.h`).
 
-- `bot_diff_pref ∈ {0, 1, 2, 3}` — 3 = "random". Stored at `bot_init`
-  time and **preserved across rounds**.
-- `bot_diff ∈ {0, 1, 2}` — resolved by `bot_resolve_diff(pref)` in
-  `server-c/src/bot.c`. For pref 0..2 the value is identity; for pref
-  3 it samples uniformly from {0, 1, 2} using the bot RNG.
+- `bot_diff_pref ∈ {0, 1, 2, 3, 4}` — 4 = "random". Stored at
+  `bot_init` time and **preserved across rounds**.
+- `bot_diff ∈ {0, 1, 2, 3}` — resolved by `bot_resolve_diff(pref)` in
+  `server-c/src/bot.c`. For pref 0..3 the value is identity; for pref
+  4 it samples uniformly from {0..3} using the bot RNG.
   `start_new_round` (`server-c/src/game.c`) re-resolves `bot_diff`
   from the stored preference on every round, so a "random" bot can
   flip personality between rounds.
 
 ### CLI / wire
 
-- `server-c/src/main.c` `-d` flag now accepts **0..3** (was 0..2).
-- LOBBY_ROSTER `flags` bits 2..3 carry `bot_diff_pref`, **not** the
-  resolved level — so a "random" slot keeps showing as `random` in the
-  client roster across rounds. The client `DIFF_LABEL` in
-  `src/client/ui/roster.js` therefore has four entries:
-  `['stupid', 'avg', 'expert', 'random']`.
+- `server-c/src/main.c` `-d` flag now accepts **0..4** (was 0..3).
+- LOBBY_ROSTER `flags` bits 2..4 carry `bot_diff_pref` (3 bits, 0..7),
+  **not** the resolved level — so a "random" slot keeps showing as
+  `random` in the client roster across rounds. The client `DIFF_LABEL`
+  in `src/client/ui/roster.js` therefore has five entries:
+  `['stupid', 'avg', 'expert', 'elite', 'random']`.
 
 ## 7. UI: alone-player gate
 

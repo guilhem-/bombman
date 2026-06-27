@@ -27,9 +27,12 @@ let duckUntil = 0;
 let duckAmount = 0;
 let unlocked = false;
 
-// User-toggleable gates, persisted to localStorage.bombman.audio = {sfx,music}
-let _sfxEnabled = true;
-let _musicEnabled = true;
+// User-toggleable gates, persisted to localStorage.bombman.audio = {sfx,music}.
+// Both default to OFF — fresh visitors land in silence and have to opt in via
+// the HUD toggles. The persisted value (once set) takes precedence so a
+// returning user keeps whatever they last picked.
+let _sfxEnabled = false;
+let _musicEnabled = false;
 try {
   const raw = localStorage.getItem('bombman.audio');
   if (raw) {
@@ -38,6 +41,9 @@ try {
     if (typeof o.music === 'boolean') _musicEnabled = o.music;
   }
 } catch (_) {}
+// Apply the gate immediately to Howler's master volume so any earlier .play()
+// (welcome splash, lobby ambience) doesn't leak audio before the user opts in.
+try { if (typeof Howler !== 'undefined') Howler.volume(_sfxEnabled ? 1 : 0); } catch (_) {}
 function _persistAudio() {
   try { localStorage.setItem('bombman.audio', JSON.stringify({ sfx: _sfxEnabled, music: _musicEnabled })); } catch (_) {}
 }
@@ -97,8 +103,11 @@ function _spatialise(worldX, worldY, listenerX, listenerY) {
 
 export const Audio = {
   // Plain 2D play (back-compat). Uses Howler if the WAV is loaded; falls
-  // back to the synth if not.
+  // back to the synth if not. Both paths are gated on _sfxEnabled —
+  // muting Howler's master volume covers the WAV path, but the Synth
+  // fallback bypasses Howler entirely, so it needs its own gate.
   play(name) {
+    if (!_sfxEnabled) return;
     const h = sfx[name];
     if (h && sfxOk[name]) {
       try { h.play(); return; } catch (e) { console.warn('[audio] play', name, e); }
@@ -112,6 +121,7 @@ export const Audio = {
   // exposes stereo pan/volume per-sound-id, but the synth only knows
   // master volume, so that's the resilient choice.
   play3D(name, worldX, worldY, listenerX = worldX, listenerY = worldY) {
+    if (!_sfxEnabled) return;
     const { pan, vol } = _spatialise(worldX, worldY, listenerX, listenerY);
     const h = sfx[name];
     if (h && sfxOk[name]) {

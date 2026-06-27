@@ -13,11 +13,13 @@
 //   killing your last-killer -> "REVENGE!"
 //   killing 3+ distinct vics -> "RAMPAGE!"
 
-import { OP } from '../../shared/opcodes.js';
+import { OP, EVT } from '../../shared/opcodes.js';
 import { Audio } from '../audio.js';
 
-const EVT_KILL = 2;
-const EVT_ROUND_END = 4;
+// Canonical one-indexed wire kinds (see server-c/src/game.h). Carrying a
+// local zero-indexed copy here used to fire streak banners on every EXPLOSION
+// (treated as KILL) and reset the streak state on every PICKUP_TAKEN
+// (treated as ROUND_END). Always import.
 
 const BANNER_MS = 1000;
 
@@ -115,9 +117,9 @@ export function mountStreaks(sock, scene, opts = {}) {
     if (!payload || payload.length < 1) return;
     const kind = payload[0];
     const p = payload.subarray(1);
-    if (kind === EVT_KILL && p.length >= 2) {
+    if (kind === EVT.KILL && p.length >= 2) {
       handleKill(p[0], p[1]);
-    } else if (kind === EVT_ROUND_END) {
+    } else if (kind === EVT.ROUND_END) {
       reset();
     }
   });

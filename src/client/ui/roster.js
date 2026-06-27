@@ -16,7 +16,9 @@ const COLORS = [
   '#9b59b6', '#1abc9c', '#e67e22', '#ecf0f1',
 ];
 
-const DIFF_LABEL = ['stupid', 'avg', 'expert', 'random'];
+// Indexed by bot_diff_pref. 0..3 are fixed tiers; 4 = "random per round"
+// (server re-resolves each round). Must agree with server-c/src/bot.c.
+const DIFF_LABEL = ['stupid', 'avg', 'expert', 'elite', 'random'];
 
 export function parseLobbyRoster(payload) {
   // The caller already stripped the EVENT op byte; payload[0] == kind.
@@ -36,7 +38,9 @@ export function parseLobbyRoster(payload) {
       pid, name, color,
       ready: (flags & 0x01) !== 0,
       isBot: (flags & 0x02) !== 0,
-      botDiff: (flags >> 2) & 0x03,
+      // Pref now needs 3 bits since Elite landed (0..4 valid). Server packs
+      // into bits 2..4 of the flags byte — see proto_event_lobby_roster.
+      botDiff: (flags >> 2) & 0x07,
     });
   }
   return out;
@@ -73,7 +77,7 @@ export function renderRoster(host, roster, myPid, sock) {
 
     const name = document.createElement('span');
     name.className = 'roster-name';
-    const safe = (r.name || `P${r.pid}`).replace(/[<&>]/g, '');
+    const safe = (r.name || `P${r.pid + 1}`).replace(/[<&>]/g, '');
     const tag = r.isBot ? ` <em class="roster-tag">${DIFF_LABEL[r.botDiff] || 'bot'}</em>` : '';
     const me  = (r.pid === myPid) ? ' <em class="roster-tag">(you)</em>' : '';
     name.innerHTML = `${safe}${tag}${me}`;

@@ -22,6 +22,20 @@ export class Sock {
     this.connected = false;
     this._reconnectTimer = null;
     this._hadFirstOpen = false; // first open is "connect", later opens are "reconnect"
+    // Last-payload cache so late-mounting UI (lobby renders after a ~1.5s
+    // welcome splash) can read state that arrived before its handlers were
+    // registered. Keyed by `${op}` for plain ops and `evt:${kind}` for EVENT
+    // frames. Without this the server-pushed LOBBY_ROSTER on WS handshake
+    // would be silently dropped before showLobby() mounts.
+    this.lastPayload = new Map();
+  }
+
+  // Returns the most recent payload seen for an opcode (Uint8Array slice
+  // AFTER the leading op byte), or null. For EVENT frames pass an `evtKind`
+  // to get the last payload for that specific kind.
+  getLast(opcode, evtKind = null) {
+    const key = evtKind == null ? `op:${opcode}` : `evt:${evtKind}`;
+    return this.lastPayload.get(key) || null;
   }
 
   connect(url) {
@@ -67,6 +81,15 @@ export class Sock {
       if (view.length < 1) return;
       const op = view[0];
       const payload = view.subarray(1);
+      // Cache so getLast() can serve UI that mounts after the frame arrived.
+      // Copy to a fresh Uint8Array — `subarray` is a view onto the WS
+      // buffer which gets reused on the next message. OP_EVENT = 5 is also
+      // keyed by event-kind so getLast(OP.EVENT, EVT.LOBBY_ROSTER) works.
+      const copy = new Uint8Array(payload);
+      this.lastPayload.set(`op:${op}`, copy);
+      if (op === 5 && payload.length >= 1) {
+        this.lastPayload.set(`evt:${payload[0]}`, copy);
+      }
       this._dispatch(op, payload);
     });
 
